@@ -710,6 +710,346 @@
          (send dc set-transformation old-transformation))
      (+ scene-side 50) (+ scene-side 50))))
 
+;;; ---------------------------------------------------------------------------
+;;; AI-WRITTEN CODE: BEGIN
+;;; Everything from here to "AI-WRITTEN CODE: END" was written by an AI (Claude).
+;;; ---------------------------------------------------------------------------
+
+;;; Paths
+
+; Vec Vec -> Boolean
+; True if both coordinates differ by no more than precision
+(define (within-precision? v1 v2)
+  (match (vec- v1 v2)
+    [(vec dx dy) (and (<= (abs dx) (precision))
+                      (<= (abs dy) (precision)))]))
+
+; BezierSegment Vec Vec -> BezierSegment
+; Produces the segment with the endpoints replaced; control points don't change
+(define (bezier-segment-with-endpoints s start end)
+  (list->bezier-segment
+   (append (list start) (bezier-segment-control-points s) (list end))))
+
+; Path
+; (path (Listof BezierSegment) Boolean)
+; A path is a non-empty list of consecutive segments of any type: every segment
+; starts where the previous one ends. In a closed path the last segment also
+; ends where the first one starts.
+; The endpoints are checked every time a path is constructed: endpoints within
+; precision are snapped together, otherwise an error is raised.
+; Example
+; (path (list (line-segment (vec 0 0) (vec 100 0))
+;             (quadratic-segment (vec 100 0) (vec 100 100) (vec 0 0)))
+;       #t)
+(struct path (segments closed?)
+  #:transparent
+  #:guard (lambda (segments closed? name)
+            (unless (and (pair? segments)
+                         (list? segments)
+                         (andmap bezier-segment? segments))
+              (raise-argument-error name "non-empty list of Bezier segments" segments))
+            (unless (boolean? closed?)
+              (raise-argument-error name "boolean?" closed?))
+            (values (join-segments segments closed? name) closed?)))
+
+; (Listof BezierSegment) Boolean Symbol -> (Listof BezierSegment)
+; Produces the segments with the shared endpoints snapped together.
+; The end of a segment is kept and the start of the next one moves to it; in a
+; closed path the end of the last segment moves to the start of the first one.
+(define (join-segments segments closed? name)
+  (define starts (map (compose first bezier-segment-endpoints) segments))
+  (define ends (map (compose second bezier-segment-endpoints) segments))
+  (define (check end start i)
+    (unless (within-precision? end start)
+      (error name "segment ~a ends at ~a but the next segment starts at ~a" i end start)))
+  (for ([end ends] [start (cdr starts)] [i (in-naturals)])
+    (check end start i))
+  (when closed?
+    (check (last ends) (first starts) (- (length segments) 1)))
+  (map bezier-segment-with-endpoints
+       segments
+       (cons (first starts) (drop-right ends 1))
+       (if closed?
+           (append (drop-right ends 1) (list (first starts)))
+           ends)))
+
+; Path -> (Listof Vec)
+; Produces the nodes (the oncurve points) of the path.
+; In a closed path the first node is not repeated at the end
+(define (path-nodes p)
+  (define starts (map (compose first bezier-segment-endpoints) (path-segments p)))
+  (if (path-closed? p)
+      starts
+      (append starts (cdr (bezier-segment-endpoints (last (path-segments p)))))))
+
+; Path Natural Vec -> Path
+; Moves the node with the given index (see path-nodes) to v, updating both the
+; segments that share it. Control points don't change
+(define (path-move-node p i v)
+  (define nodes (path-nodes p))
+  (unless (and (exact-nonnegative-integer? i) (< i (length nodes)))
+    (raise-argument-error 'path-move-node "index of a node in the path" i))
+  (define moved (list-set nodes i v))
+  (define-values (starts ends)
+    (if (path-closed? p)
+        (values moved (append (cdr moved) (list (car moved))))
+        (values (drop-right moved 1) (cdr moved))))
+  (path (map bezier-segment-with-endpoints (path-segments p) starts ends)
+        (path-closed? p)))
+
+; Path -> Real
+; Produces the length of the path
+(define (path-length p)
+  (apply + (map bezier-segment-length (path-segments p))))
+
+; Path Natural Real -> (Listof (or Path #f))
+; Splits the path at time t (0 <= t <= 1) of the segment with index i.
+; An open path produces a list of two open paths; as in split-at-time, the first
+; or the second is #f when the path is split at its start or at its end.
+; A closed path produces a list with one open path, which starts and ends at the
+; split point
+(define (path-split-at-time p i t)
+  (define segments (path-segments p))
+  (unless (and (exact-nonnegative-integer? i) (< i (length segments)))
+    (raise-argument-error 'path-split-at-time "index of a segment in the path" i))
+  (unless (and (real? t) (<= 0 t 1))
+    (raise-argument-error 'path-split-at-time "real number between 0 and 1" t))
+  (define-values (before from-i) (split-at segments i))
+  ; split-at-time only recognizes the exact numbers 0 and 1
+  (define parts (split-at-time (car from-i) (cond [(= t 0) 0] [(= t 1) 1] [else t])))
+  (define left (append before (filter values (list (first parts)))))
+  (define right (append (filter values (list (second parts))) (cdr from-i)))
+  (define (open-path segments)
+    (and (pair? segments) (path segments #f)))
+  (if (path-closed? p)
+      (list (open-path (append right left)))
+      (list (open-path left) (open-path right))))
+
+; BezierSegment (or 'x 'y) -> (Listof Real)
+; Like find-extremes but produces an empty list for lines, and for curves whose
+; derivative is constant on the axis (find-extremes divides by zero on them)
+(define (segment-extreme-times s axis)
+  (cond [(line-segment? s) null]
+        [(apply = (map (if (symbol=? axis 'x) vec-x vec-y)
+                       (bezier-segment->list (bezier-derivative s))))
+         null]
+        [else (find-extremes s axis)]))
+
+; Path (or 'x 'y) -> (Listof (cons Natural Real))
+; Produces the extremes of the curves in the path, each one as the index of the
+; segment and the time in that segment (the arguments of path-split-at-time).
+; An extreme on a node shared by two curves is listed once for each curve
+(define (path-find-extremes p [axis 'x])
+  (for*/list ([(s i) (in-indexed (path-segments p))]
+              [t (segment-extreme-times s axis)])
+    (cons i t)))
+
+; Path -> BoundingBox
+; Produces the bounding box of the path
+(define (path-bounding-box p)
+  (define extremes
+    (for*/list ([s (path-segments p)]
+                [axis '(x y)]
+                [t (segment-extreme-times s axis)])
+      (point-at-time s t)))
+  (apply combine-bounding-boxes
+         (map point-bounding-box (append (path-nodes p) extremes))))
+
+; PathPoint
+; (path-point Vec Boolean)
+; A point of an outline marked as oncurve or offcurve
+(struct path-point (position on-curve?)
+  #:transparent)
+
+; Path -> (Listof PathPoint)
+; Produces the points of the path marked as oncurve or offcurve.
+; In a closed path the first point is not repeated at the end
+(define (path->points p)
+  (define points
+    (cons (path-point (first (path-nodes p)) #t)
+          (append*
+           (for/list ([s (path-segments p)])
+             (append (map (lambda (v) (path-point v #f)) (bezier-segment-control-points s))
+                     (list (path-point (second (bezier-segment-endpoints s)) #t)))))))
+  (if (path-closed? p) (drop-right points 1) points))
+
+; (Listof PathPoint) Boolean Boolean -> Path
+; Produces a path from a list of marked points.
+; Between two oncurve points there can be no offcurve points (line), one
+; (quadratic) or two (cubic).
+; If quadratic? is true every curve is quadratic, as in TrueType: the oncurve
+; point implied between two consecutive offcurve points is added.
+; A closed path can start with an offcurve point, an open path can't
+(define (points->path points closed? #:quadratic? [quadratic? #f])
+  (define explicit (if quadratic? (add-implied-points points closed?) points))
+  (define-values (leading from-node)
+    (splitf-at explicit (negate path-point-on-curve?)))
+  (when (null? from-node)
+    (error 'points->path "the path needs at least one oncurve point"))
+  (when (and (not closed?) (pair? leading))
+    (error 'points->path "an open path can't start with an offcurve point"))
+  ; a closed path is rotated to start from a node, which is repeated at the end
+  (define ordered
+    (if closed?
+        (append from-node leading (list (car from-node)))
+        from-node))
+  (when (null? (cdr explicit))
+    (error 'points->path "the path needs at least two points"))
+  (path (let loop ([start (car ordered)] [others (cdr ordered)])
+          (define-values (off from-end) (splitf-at others (negate path-point-on-curve?)))
+          (when (null? from-end)
+            (error 'points->path "an open path can't end with an offcurve point"))
+          (when (> (length off) 2)
+            (error 'points->path "more than two consecutive offcurve points after ~a"
+                   (path-point-position start)))
+          (define segment
+            (list->bezier-segment
+             (map path-point-position (append (list start) off (list (car from-end))))))
+          (if (null? (cdr from-end))
+              (list segment)
+              (cons segment (loop (car from-end) (cdr from-end)))))
+        closed?))
+
+; (Listof PathPoint) Boolean -> (Listof PathPoint)
+; Adds the oncurve point implied halfway between consecutive offcurve points.
+; In a closed path the last point and the first one are consecutive
+(define (add-implied-points points closed?)
+  (define (implied p1 p2)
+    (if (or (path-point-on-curve? p1) (path-point-on-curve? p2))
+        null
+        (list (path-point (vec* (vec+ (path-point-position p1) (path-point-position p2)) 1/2)
+                          #t))))
+  (if (null? points)
+      null
+      (append*
+       (for/list ([p1 points]
+                  [p2 (append (cdr points) (list (and closed? (car points))))])
+         (cons p1 (if p2 (implied p1 p2) null))))))
+
+; Tests for the paths, run with: raco test beziers.rkt
+(module+ test
+  (require rackunit)
+
+  (define (on x y) (path-point (vec x y) #t))
+  (define (off x y) (path-point (vec x y) #f))
+  (define line (line-segment (vec 0 0) (vec 100 0)))
+  (define quad (quadratic-segment (vec 100 0) (vec 200 0) (vec 200 100)))
+  (define cubic (cubic-segment (vec 200 100) (vec 200 200) (vec 0 200) (vec 0 0)))
+  (define open (path (list line quad) #f))
+  (define closed (path (list line quad cubic) #t))
+
+  (test-case "endpoints are snapped within precision and rejected otherwise"
+    (define near (line-segment (vec 100.0001 0) (vec 0 0.0001)))
+    (check-equal? (path (list line near) #t)
+                  (path (list line (line-segment (vec 100 0) (vec 0 0))) #t))
+    (check-exn #rx"segment 0 ends at"
+               (lambda () (path (list line (line-segment (vec 100.0002 0) (vec 0 0))) #f)))
+    (check-exn #rx"segment 1 ends at" (lambda () (path (list line quad) #t)))
+    (parameterize ([precision 1])
+      (check-not-exn (lambda () (path (list line (line-segment (vec 101 0) (vec 0 0))) #f))))
+    (check-exn exn:fail:contract? (lambda () (path null #f)))
+    (check-exn exn:fail:contract? (lambda () (path (list (vec 0 0)) #f)))
+    (check-exn exn:fail:contract? (lambda () (path (list line) 'yes))))
+
+  (test-case "nodes"
+    (check-equal? (path-nodes open) (list (vec 0 0) (vec 100 0) (vec 200 100)))
+    (check-equal? (path-nodes closed) (list (vec 0 0) (vec 100 0) (vec 200 100)))
+    (check-equal? (path-segments (path-move-node open 1 (vec 50 50)))
+                  (list (line-segment (vec 0 0) (vec 50 50))
+                        (quadratic-segment (vec 50 50) (vec 200 0) (vec 200 100))))
+    (check-equal? (path-segments (path-move-node closed 0 (vec -10 0)))
+                  (list (line-segment (vec -10 0) (vec 100 0))
+                        quad
+                        (cubic-segment (vec 200 100) (vec 200 200) (vec 0 200) (vec -10 0))))
+    (check-equal? (last (path-nodes (path-move-node open 2 (vec 7 7)))) (vec 7 7))
+    (check-exn exn:fail:contract? (lambda () (path-move-node closed 3 (vec 0 0)))))
+
+  (test-case "a closed path can be a single curve"
+    (define loop (path (list (cubic-segment (vec 0 0) (vec 100 100) (vec -100 100) (vec 0 0))) #t))
+    (check-equal? (path-nodes loop) (list (vec 0 0)))
+    (check-equal? (path-nodes (path-move-node loop 0 (vec 0 -5))) (list (vec 0 -5)))
+    (check-equal? (points->path (path->points loop) #t) loop))
+
+  (test-case "length"
+    (check-= (path-length (points->path (list (on 0 0) (on 30 0) (on 30 40)) #t)) 120 1e-9)
+    (check-= (path-length closed)
+             (+ 100 (bezier-segment-length quad) (bezier-segment-length cubic)) 1e-9))
+
+  (test-case "split"
+    (for* ([i 2] [t '(0.25 0.5 1/3)])
+      (define parts (path-split-at-time open i t))
+      (check-equal? (last (path-nodes (first parts))) (first (path-nodes (second parts))))
+      (check-= (+ (path-length (first parts)) (path-length (second parts)))
+               (path-length open) 0.01))
+    (for ([t '(0 0.0)])
+      (check-equal? (path-split-at-time open 0 t) (list #f open)))
+    (for ([t '(1 1.0)])
+      (check-equal? (path-split-at-time open 1 t) (list open #f))
+      (check-equal? (path-split-at-time open 0 t)
+                    (list (path (list line) #f) (path (list quad) #f))))
+    (define opened (path-split-at-time closed 2 0.5))
+    (check-equal? (length opened) 1)
+    (check-false (path-closed? (first opened)))
+    (check-equal? (length (path-segments (first opened))) 4)
+    (check-equal? (first (path-nodes (first opened))) (point-at-time cubic 0.5))
+    (check-equal? (last (path-nodes (first opened))) (point-at-time cubic 0.5))
+    (check-= (path-length (first opened)) (path-length closed) 0.01)
+    (check-exn exn:fail:contract? (lambda () (path-split-at-time open 2 0.5)))
+    (check-exn exn:fail:contract? (lambda () (path-split-at-time open 0 1.5))))
+
+  (test-case "extremes and bounding box"
+    (check-equal? (path-find-extremes (path (list line) #f)) null)
+    (define arch (path (list line (cubic-segment (vec 100 0) (vec 100 100) (vec 0 100) (vec 0 0))) #t))
+    (check-equal? (path-find-extremes arch 'y) (list (cons 1 1/2)))
+    (check-equal? (path-bounding-box arch) (cons (vec 0 0) (vec 100 75)))
+    ; evenly spaced x coordinates: find-extremes fails on this segment
+    (define even (path (list (cubic-segment (vec 0 0) (vec 100 300) (vec 200 -300) (vec 300 0))) #f))
+    (check-equal? (path-find-extremes even 'x) null)
+    (check-equal? (length (path-find-extremes even 'y)) 2)
+    ; compared with many points along the curves
+    (for ([p (list open closed arch even)])
+      (define bb (path-bounding-box p))
+      (define sampled
+        (apply combine-bounding-boxes
+               (map point-bounding-box
+                    (append-map (lambda (s) (bezier-segment-polygonize s 1000)) (path-segments p)))))
+      (for ([side (list bounding-box-min-x bounding-box-min-y bounding-box-max-x bounding-box-max-y)])
+        (check-= (side bb) (side sampled) 0.01))))
+
+  (test-case "marked points"
+    (define points
+      (list (on 0 0) (on 100 0) (off 200 0) (on 200 100) (off 200 200) (off 0 200)))
+    (check-equal? (points->path points #t) closed)
+    (check-equal? (path->points closed) points)
+    (check-equal? (points->path (path->points open) #f) open)
+    ; a closed path that starts with offcurve points
+    (check-equal? (points->path (append (drop points 4) (take points 4)) #t) closed)
+    (check-exn #rx"can't start" (lambda () (points->path (list (off 0 0) (on 1 1)) #f)))
+    (check-exn #rx"can't end" (lambda () (points->path (list (on 0 0) (off 1 1)) #f)))
+    (check-exn #rx"at least one" (lambda () (points->path (list (off 0 0) (off 1 1)) #t)))
+    (check-exn #rx"at least one" (lambda () (points->path null #t)))
+    (check-exn #rx"at least two" (lambda () (points->path (list (on 0 0)) #t)))
+    (check-exn #rx"more than two"
+               (lambda () (points->path (list (on 0 0) (off 1 0) (off 2 0) (off 3 0) (on 4 0)) #f))))
+
+  (test-case "TrueType quadratics"
+    (check-equal? (path-segments
+                   (points->path (list (on 0 0) (off 0 50) (off 100 50) (on 100 0)) #f
+                                 #:quadratic? #t))
+                  (list (quadratic-segment (vec 0 0) (vec 0 50) (vec 50 50))
+                        (quadratic-segment (vec 50 50) (vec 100 50) (vec 100 0))))
+    ; no oncurve points at all
+    (define round
+      (points->path (list (off 0 0) (off 100 0) (off 100 100) (off 0 100)) #t #:quadratic? #t))
+    (check-equal? (path-nodes round) (list (vec 50 0) (vec 100 50) (vec 50 100) (vec 0 50)))
+    (check-equal? (path-bounding-box round) (cons (vec 0 0) (vec 100 100)))
+    (check-equal? (points->path (path->points round) #t) round)))
+
+;;; ---------------------------------------------------------------------------
+;;; AI-WRITTEN CODE: END
+;;; ---------------------------------------------------------------------------
+
+
 
 ;(define segment/c (flat-named-contract 'segment/c (listof vec?)))
 ;
