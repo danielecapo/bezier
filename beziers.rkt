@@ -740,71 +740,6 @@
 
 
  
-; BezierSegment, DrawingPath -> DrawingPath
-; Draws the Bezier segment in the Drawing Path
-
-(define (bezier-segment->path b p)
-  (displayln b)
-  (match b
-    [(line-segment p0 p1)
-     (begin
-       (send p move-to (vec-x p0) (vec-y p0))
-       (send p line-to (vec-x p1) (vec-y p1)))]
-    [(struct quadratic-segment _)
-     (bezier-segment->path (quadratic->cubic b) p)]
-    [(cubic-segment p0 p1 p2 p3)
-     (begin
-       (send p move-to (vec-x p0) (vec-y p0))
-       (send p curve-to
-             (vec-x p1) (vec-y p1)
-             (vec-x p2) (vec-y p2)
-             (vec-x p3) (vec-y p3)))]
-    [_ (error "Object is not a valid Bézier")]))
-  
-;
-;; print-beziers
-;; (listof Beziers) -> Void
-;; print the beziers
-;(define (print-beziers . bs)
-;  (print (apply beziers->pict bs)))
-;
-; (listof BezierSegmnent) -> Pict
-; produces a pict that represents the curves with x and y axes
-(define (bezier-segments->pict . bs)
-  (let* ([scene-side 300]
-         [b-box (apply combine-bounding-boxes (map bezier-segment-bounding-box bs))]
-         [real-side 2000]
-         [max-x (bounding-box-max-x b-box)]
-         [max-y (bounding-box-max-y b-box)]
-         [min-x (bounding-box-min-x b-box)]
-         [min-y (bounding-box-min-y b-box)]
-         [f (/ scene-side (max (- max-x min-x) (- max-y min-y)))])
-    (pict:dc
-     (lambda (dc dx dy)
-     
-         (define old-brush (send dc get-brush))
-         (define old-pen (send dc get-pen))
-         (define old-transformation (send dc get-transformation))
-         
-         (send dc scale f (- f))
-         (send dc translate (- (/ 25 f) min-x) (- (/ -25 f) max-y))
-         (send dc set-pen "Gainsboro" 10 'solid)
-         ;(send dc draw-line min-x 0 max-x 0)
-         ;(send dc draw-line 0 max-y 0 min-y)
-         (send dc set-brush "white" 'transparent)
-         (send dc set-pen "Red" 10 'solid)
-         
-         (for-each (lambda (b)
-                     (define path (new dc-path%))
-                     (bezier-segment->path b path)
-                     (send dc draw-path path dx dy 'winding))
-                   bs)
-         
-         (send dc set-brush old-brush)
-         (send dc set-pen old-pen)
-         (send dc set-transformation old-transformation))
-     (+ scene-side 50) (+ scene-side 50))))
-
 ;;; ---------------------------------------------------------------------------
 ;;; AI-WRITTEN CODE: BEGIN
 ;;; Everything from here to "AI-WRITTEN CODE: END" was written by an AI (Claude).
@@ -2428,3 +2363,175 @@
 ;;(apply print-beziers (join-segment-parts u1 u2)) ; union
 ;;(apply print-beziers (join-segment-parts s1 s2)) ; subtraction
 ;;(apply print-beziers (join-segment-parts i1 i2)) ; intersection
+
+;;; ---------------------------------------------------------------------------
+;;; Drawing
+;;; AI-MODIFIED CODE: BEGIN
+;;; Penti's original procedures to draw Bezier segments, moved here and extended
+;;; by an AI (Claude) to draw paths too. The comments that begin with "Changed"
+;;; and "New" say what is different.
+;;; ---------------------------------------------------------------------------
+
+; New
+; BezierSegment, DrawingPath -> Void
+; Adds the Bezier segment to the Drawing Path, from the current position of
+; the Drawing Path (that has to be the first endpoint of the segment)
+(define (add-bezier-segment b p)
+  (match b
+    [(line-segment _ p1)
+     (send p line-to (vec-x p1) (vec-y p1))]
+    [(struct quadratic-segment _)
+     (add-bezier-segment (quadratic->cubic b) p)]
+    [(cubic-segment _ p1 p2 p3)
+     (send p curve-to
+           (vec-x p1) (vec-y p1)
+           (vec-x p2) (vec-y p2)
+           (vec-x p3) (vec-y p3))]
+    [_ (error "Object is not a valid Bézier")]))
+
+; BezierSegment, DrawingPath -> Void
+; Draws the Bezier segment in the Drawing Path
+; Changed: it doesn't print the segment anymore
+(define (bezier-segment->path b p)
+  (define start (car (bezier-segment-endpoints b)))
+  (send p move-to (vec-x start) (vec-y start))
+  (add-bezier-segment b p))
+
+; New
+; Path, DrawingPath -> Void
+; Draws the path in the Drawing Path as one continuous line, closed if the path
+; is closed
+(define (path->drawing-path pt p)
+  (define start (car (path-nodes pt)))
+  (send p move-to (vec-x start) (vec-y start))
+  (for ([s (path-segments pt)])
+    (add-bezier-segment s p))
+  (when (path-closed? pt)
+    (send p close)))
+
+;
+;; print-beziers
+;; (listof Beziers) -> Void
+;; print the beziers
+;(define (print-beziers . bs)
+;  (print (apply beziers->pict bs)))
+;
+
+; (or BezierSegment Path) ... -> Pict
+; Produces a pict that represents the segments and the paths, scaled to fit.
+; Segments and paths can be mixed
+; Example
+; (bezier-segments->pict (line-segment (vec 0 0) (vec 100 0))
+;                        (path (list (line-segment (vec 0 0) (vec 50 80))) #f))
+; Changed:
+; - accepts paths
+; - the pict can be placed inside other picts
+; - the line has the same thickness whatever the size of the curves
+; - without arguments (for example when an intersection is empty) or with curves
+;   of no size it doesn't raise an error
+(define (bezier-segments->pict . bs)
+  (for ([b bs])
+    (unless (or (bezier-segment? b) (path? b))
+      (raise-argument-error 'bezier-segments->pict "(or/c bezier-segment? path?)" b)))
+  (let* ([scene-side 300]
+         [margin 25]
+         [b-box (if (null? bs)
+                    (point-bounding-box (vec 0 0))
+                    (apply combine-bounding-boxes
+                           (map (lambda (b)
+                                  (if (path? b)
+                                      (path-bounding-box b)
+                                      (bezier-segment-bounding-box b)))
+                                bs)))]
+         [max-x (bounding-box-max-x b-box)]
+         [max-y (bounding-box-max-y b-box)]
+         [min-x (bounding-box-min-x b-box)]
+         [min-y (bounding-box-min-y b-box)]
+         [side (max (- max-x min-x) (- max-y min-y))]
+         [f (if (= side 0) 1 (/ scene-side side))])
+    (pict:dc
+     (lambda (dc dx dy)
+       (define old-brush (send dc get-brush))
+       (define old-pen (send dc get-pen))
+       (define old-transformation (send dc get-transformation))
+
+       ; dx and dy are not in the units of the curves: move before scaling
+       (send dc translate (+ dx margin) (+ dy margin))
+       (send dc scale f (- f))
+       (send dc translate (- min-x) (- max-y))
+       (send dc set-brush "white" 'transparent)
+       (send dc set-pen "Red" (/ 3 f) 'solid)
+
+       (for ([b bs])
+         (define p (new dc-path%))
+         (if (path? b)
+             (path->drawing-path b p)
+             (bezier-segment->path b p))
+         (send dc draw-path p 0 0 'winding))
+
+       (send dc set-brush old-brush)
+       (send dc set-pen old-pen)
+       (send dc set-transformation old-transformation))
+     (+ scene-side (* 2 margin)) (+ scene-side (* 2 margin)))))
+
+(module+ test
+  ; Pict -> Bytes
+  ; The pixels of the pict
+  (define (pict-pixels p)
+    (define bitmap (pict:pict->bitmap p))
+    (define-values (w h) (values (send bitmap get-width) (send bitmap get-height)))
+    (define pixels (make-bytes (* 4 w h)))
+    (send bitmap get-argb-pixels 0 0 w h pixels)
+    pixels)
+
+  (define blank-pixels (pict-pixels (pict:blank 350 350)))
+
+  (define drawing-segments
+    (list (line-segment (vec 0 0) (vec 200 0))
+          (quadratic-segment (vec 200 0) (vec 300 150) (vec 200 300))
+          (cubic-segment (vec 200 300) (vec 100 400) (vec 50 100) (vec 0 0))))
+
+  (test-case "draw segments and paths"
+    (define closed (path drawing-segments #t))
+    (define pictures
+      (list (apply bezier-segments->pict drawing-segments)
+            (bezier-segments->pict closed)
+            (bezier-segments->pict (path (take drawing-segments 2) #f))
+            (bezier-segments->pict (car drawing-segments) closed)))
+    (for ([p pictures])
+      (check-true (pict:pict? p))
+      (check-false (equal? (pict-pixels p) blank-pixels)))
+    ; nothing is printed
+    (check-equal? (let ([o (open-output-string)])
+                    (parameterize ([current-output-port o])
+                      (pict-pixels (car pictures)))
+                    (get-output-string o))
+                  ""))
+
+  (test-case "an open path is not closed by the drawing"
+    (define open (path (take drawing-segments 2) #f))
+    (define (commands pt)
+      (define p (new dc-path%))
+      (path->drawing-path pt p)
+      (define-values (closed-parts open-part) (send p get-datum))
+      (list (length closed-parts) (pair? open-part)))
+    (check-equal? (commands open) '(0 #t))
+    (check-equal? (commands (path drawing-segments #t)) '(1 #f)))
+
+  (test-case "the drawing doesn't depend on its position or on the size of the curves"
+    (define closed (path drawing-segments #t))
+    (define p (bezier-segments->pict closed))
+    (check-equal? (pict-pixels (pict:inset/clip (pict:inset p 60 40 0 0) -60 -40 0 0))
+                  (pict-pixels p))
+    (check-equal? (pict-pixels (bezier-segments->pict (scale closed 8)))
+                  (pict-pixels p)))
+
+  (test-case "nothing to draw, curves without size, wrong arguments"
+    (check-equal? (pict-pixels (bezier-segments->pict)) blank-pixels)
+    (check-true (pict:pict? (bezier-segments->pict (line-segment (vec 5 5) (vec 5 5)))))
+    (check-exn #rx"bezier-segment\\? path\\?"
+               (lambda () (bezier-segments->pict (vec 0 0))))))
+
+;;; ---------------------------------------------------------------------------
+;;; AI-MODIFIED CODE: END
+;;; ---------------------------------------------------------------------------
