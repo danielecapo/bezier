@@ -575,16 +575,16 @@
 
 (add-method transform 
             (method ((b quadratic-segment?) (m trans-mat?)) 
-                    (line-segment (transform (quadratic-segment-p0 b) m)
-                                  (transform (quadratic-segment-p1 b) m)
-                                  (transform (quadratic-segment-p2 b) m))))
+                    (quadratic-segment (transform (quadratic-segment-p0 b) m)
+                                       (transform (quadratic-segment-p1 b) m)
+                                       (transform (quadratic-segment-p2 b) m))))
 
 (add-method transform 
             (method ((b cubic-segment?) (m trans-mat?)) 
-                    (line-segment (transform (cubic-segment-p0 b) m)
-                                  (transform (cubic-segment-p1 b) m)
-                                  (transform (cubic-segment-p2 b) m)
-                                  (transform (cubic-segment-p3 b) m))))
+                    (cubic-segment (transform (cubic-segment-p0 b) m)
+                                   (transform (cubic-segment-p1 b) m)
+                                   (transform (cubic-segment-p2 b) m)
+                                   (transform (cubic-segment-p3 b) m))))
 
 
 (add-method translate 
@@ -642,6 +642,28 @@
                                    (scale (cubic-segment-p1 b) fx fy)
                                    (scale (cubic-segment-p2 b) fx fy)
                                    (scale (cubic-segment-p3 b) fx fy))))
+
+;;; AI-WRITTEN CODE: BEGIN (rotation of the segments)
+
+(add-method rotate 
+            (method ((b line-segment?) (a number?))
+                    (line-segment (rotate (line-segment-p0 b) a)
+                                  (rotate (line-segment-p1 b) a))))
+
+(add-method rotate 
+            (method ((b quadratic-segment?) (a number?)) 
+                    (quadratic-segment (rotate (quadratic-segment-p0 b) a)
+                                       (rotate (quadratic-segment-p1 b) a)
+                                       (rotate (quadratic-segment-p2 b) a))))
+
+(add-method rotate 
+            (method ((b cubic-segment?) (a number?)) 
+                    (cubic-segment (rotate (cubic-segment-p0 b) a)
+                                   (rotate (cubic-segment-p1 b) a)
+                                   (rotate (cubic-segment-p2 b) a)
+                                   (rotate (cubic-segment-p3 b) a))))
+
+;;; AI-WRITTEN CODE: END (rotation of the segments)
 
 (add-method skew-x 
             (method ((b line-segment?) (a number?))
@@ -925,6 +947,53 @@
   (apply combine-bounding-boxes
          (map point-bounding-box (append (path-nodes p) extremes))))
 
+; Path (BezierSegment -> BezierSegment) -> Path
+; Produces the path with every segment replaced by the result of f
+(define (path-map-segments f p)
+  (path (map f (path-segments p)) (path-closed? p)))
+
+;; Transformations of a path, the same as for vectors and segments. All the
+;; points are transformed, control points included, and the order of the
+;; segments doesn't change: so a reflection, or a scale with one negative
+;; factor, turns a clockwise path into a counterclockwise one.
+;; To transform around a point different from the origin use the macros in
+;; geometric-generic.rkt, for example (rotate. p from (100 50) (/ pi 2))
+(add-method transform
+            (method ((p path?) (m trans-mat?))
+                    (path-map-segments (lambda (s) (transform s m)) p)))
+
+(add-method translate
+            (method ((p path?) (x number?) (y number?))
+                    (path-map-segments (lambda (s) (translate s x y)) p)))
+
+(add-method scale
+            (method ((p path?) (fx number?))
+                    (path-map-segments (lambda (s) (scale s fx)) p)))
+
+(add-method scale
+            (method ((p path?) (fx number?) (fy number?))
+                    (path-map-segments (lambda (s) (scale s fx fy)) p)))
+
+(add-method rotate
+            (method ((p path?) (a number?))
+                    (path-map-segments (lambda (s) (rotate s a)) p)))
+
+(add-method skew-x
+            (method ((p path?) (a number?))
+                    (path-map-segments (lambda (s) (skew-x s a)) p)))
+
+(add-method skew-y
+            (method ((p path?) (a number?))
+                    (path-map-segments (lambda (s) (skew-y s a)) p)))
+
+(add-method reflect-x
+            (method ((p path?))
+                    (path-map-segments reflect-x p)))
+
+(add-method reflect-y
+            (method ((p path?))
+                    (path-map-segments reflect-y p)))
+
 ; PathPoint
 ; (path-point Vec Boolean)
 ; A point of an outline marked as oncurve or offcurve
@@ -1066,6 +1135,52 @@
     (check-= (path-length (first opened)) (path-length closed) 0.01)
     (check-exn exn:fail:contract? (lambda () (path-split-at-time open 2 0.5)))
     (check-exn exn:fail:contract? (lambda () (path-split-at-time open 0 1.5))))
+
+  ; checks that two paths have the same structure and the same points, up to rounding
+  (define (check-path p1 p2)
+    (define points1 (path->points p1))
+    (define points2 (path->points p2))
+    (check-equal? (path-closed? p1) (path-closed? p2))
+    (check-equal? (map path-point-on-curve? points1) (map path-point-on-curve? points2))
+    (for ([a points1] [b points2])
+      (check-= (vec-length (vec- (path-point-position a) (path-point-position b))) 0 0.001)))
+
+  (test-case "transformations"
+    ; the points of the path, moved one by one with f
+    (define (move-points p f)
+      (points->path (for/list ([pt (path->points p)])
+                      (path-point (f (path-point-position pt)) (path-point-on-curve? pt)))
+                    (path-closed? p)))
+    ; the expected coordinates are written out instead of calling the methods of vec
+    (define (moved p fx fy)
+      (move-points p (lambda (v) (vec (fx (vec-x v) (vec-y v)) (fy (vec-x v) (vec-y v))))))
+    (for ([p (list open closed)])
+      (check-equal? (translate p 10 -20)
+                    (moved p (lambda (x y) (+ x 10)) (lambda (x y) (- y 20))))
+      (check-equal? (scale p 2) (moved p (lambda (x y) (* 2 x)) (lambda (x y) (* 2 y))))
+      (check-equal? (scale p 2 1/2) (moved p (lambda (x y) (* 2 x)) (lambda (x y) (/ y 2))))
+      (check-equal? (reflect-x p) (moved p (lambda (x y) (- x)) (lambda (x y) y)))
+      (check-equal? (reflect-y p) (moved p (lambda (x y) x) (lambda (x y) (- y))))
+      (check-path (rotate p (/ pi 2)) (moved p (lambda (x y) (- y)) (lambda (x y) x)))
+      (check-path (skew-x p (/ pi 4)) (moved p (lambda (x y) (- x y)) (lambda (x y) y)))
+      (check-path (skew-y p (/ pi 4)) (moved p (lambda (x y) x) (lambda (x y) (+ x y))))
+      (check-equal? (transform p (trans-mat 1 2 3 4 5 6))
+                    (moved p (lambda (x y) (+ x (* 2 y) 5)) (lambda (x y) (+ (* 3 x) (* 4 y) 6))))
+      (check-path (rotate. p from (100 50) (/ pi 2))
+                  (moved p (lambda (x y) (- 150 y)) (lambda (x y) (- x 50))))
+      ; at any angle the shape doesn't change
+      (check-= (path-length (rotate p 0.7)) (path-length p) 0.01)))
+
+  (test-case "transformations with a matrix"
+    (define identity-matrix (scale-matrix 1))
+    (for ([p (list open closed)])
+      (check-path (transform p (rotation-matrix 0.7)) (rotate p 0.7))
+      (check-path (transform p (skew-x identity-matrix 0.3)) (skew-x p 0.3))
+      (check-path (transform p (skew-y identity-matrix 0.3)) (skew-y p 0.3))
+      ; a combined matrix gives the same path as the single steps
+      (define m (translate (rotate (scale (translate identity-matrix 30 -10) 2 3) 0.7) 5 6))
+      (check-path (transform p m)
+                  (translate (rotate (scale (translate p 30 -10) 2 3) 0.7) 5 6))))
 
   (test-case "extremes and bounding box"
     (check-equal? (path-find-extremes (path (list line) #f)) null)
