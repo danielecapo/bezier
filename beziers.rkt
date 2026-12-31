@@ -1098,6 +1098,509 @@
 ;;; AI-WRITTEN CODE: END
 ;;; ---------------------------------------------------------------------------
 
+;;; ---------------------------------------------------------------------------
+;;; Boolean operations
+;;; AI-MODIFIED CODE: BEGIN
+;;; Penti's original code for the Boolean operations, restored and adapted by an
+;;; AI (Claude) to work with the path struct. The names of the original functions
+;;; are kept where the function does the same work; the comments that begin with
+;;; "Changed" and "New" say what is different.
+;;; ---------------------------------------------------------------------------
+
+; -> Real
+; New: the distance under which two positions are the same point for the Boolean
+; operations. It replaces the fixed distances of 1 and 3 units
+(define (boolean-tolerance) (* 100 (precision)))
+
+; Vec Vec Real -> Boolean
+(define (near? v1 v2 tolerance)
+  (<= (vec-length (vec- v1 v2)) tolerance))
+
+; BezierSegment -> Vec
+; produce the start point of the segment
+(define (start-point s)
+  (first (bezier-segment-endpoints s)))
+
+; BezierSegment -> Vec
+; produce the end point of the segment
+(define (end-point s)
+  (second (bezier-segment-endpoints s)))
+
+;;; Direction of the paths
+
+; Path -> Real
+; produce the signed area of a closed path (positive if counter-clockwise).
+; Changed: the area is exact, the curves are not reduced to polygons
+(define (path-signed-area p)
+  (define nodes (path-nodes p))
+  (+ (signed-polygonal-area (append nodes (list (first nodes))))
+     (apply + (map bezier-segment-signed-area (path-segments p)))))
+
+; Path -> Path
+(define (path-reverse p)
+  (path (reverse (map bezier-segment-reverse (path-segments p)))
+        (path-closed? p)))
+
+; Path -> Boolean
+; check if the orientation of a closed path is clockwise
+(define (clockwise? p)
+  (< (path-signed-area p) 0))
+
+; Path -> Path
+; produces a new clockwise path
+(define (clockwise p)
+  (if (clockwise? p) p (path-reverse p)))
+
+; Path -> Path
+; produces a new counter-clockwise path
+(define (c-clockwise p)
+  (if (clockwise? p) (path-reverse p) p))
+
+;;; Points inside a path
+
+; Real BezierSegment -> (listOf Real)
+; produce the x coordinates where the segment crosses the horizontal line y=h.
+; Changed: the segment is divided at its vertical extremes, and a part crosses
+; the line only when it goes from one side to the other. A node on the line is
+; counted once, and a curve that only touches the line is not counted
+(define (segment-intersect-hor h s)
+  (define points (bezier-segment->list s))
+  (define xs (map vec-x points))
+  (define ys (map vec-y points))
+  (define (above? t) (> (bezier-value ys t) h))
+  (define times
+    (append '(0) (sort (filter (lambda (t) (< 0 t 1)) (segment-extreme-times s 'y)) <) '(1)))
+  (for/list ([t0 times]
+             [t1 (cdr times)]
+             #:unless (eq? (above? t0) (above? t1)))
+    (define-values (lower upper)
+      (for/fold ([lower t0] [upper t1])
+                ([_ 50])
+        (define middle (/ (+ lower upper) 2.0))
+        (if (eq? (above? middle) (above? t0))
+            (values middle upper)
+            (values lower middle))))
+    (bezier-value xs lower)))
+
+; Vec Path -> Boolean
+; true if the point represented by vec is inside the closed path
+(define (point-inside-path? v p)
+  (odd? (for*/sum ([s (path-segments p)]
+                   [x (segment-intersect-hor (vec-y v) s)])
+          (if (< x (vec-x v)) 1 0))))
+
+; BezierSegment Path -> Boolean
+; True if the segment, that doesn't cross the path, is inside the closed path.
+; Changed: when the midpoint touches the path another point is used
+(define (midpoint-inside? s p)
+  (define (touches-path? v)
+    (ormap (lambda (other) (on-segment? other v (boolean-tolerance)))
+           (path-segments p)))
+  (define points
+    (map (lambda (t) (point-at-time s t)) '(0.5 0.3 0.7 0.15 0.85)))
+  (point-inside-path? (or (findf (negate touches-path?) points) (first points))
+                      p))
+
+;;; Intersections
+
+; BezierSegment Vec Real -> (or Real #f)
+; New: like time-at-point but with the given tolerance, produces #f if the point
+; is not on the segment
+(define (time-near-point s v tolerance)
+  (define (outside? low high n)
+    (or (< n (- low tolerance)) (> n (+ high tolerance))))
+  (match (points-bounding-box (bezier-segment->list s))
+    [(cons (vec x0 y0) (vec x1 y1))
+     (cond [(or (outside? x0 x1 (vec-x v)) (outside? y0 y1 (vec-y v))) #f]
+           [else
+            (define t ((if (line-segment? s) line-time-at-point curve-time-at-point)
+                       s v tolerance))
+            (if (nan? t) #f t)])]))
+
+; BezierSegment Vec Real -> Boolean
+(define (on-segment? s v tolerance)
+  (and (time-near-point s v tolerance) #t))
+
+; (listof Vec) -> BoundingBox
+(define (points-bounding-box vs)
+  (define xs (map vec-x vs))
+  (define ys (map vec-y vs))
+  (cons (vec (apply min xs) (apply min ys))
+        (vec (apply max xs) (apply max ys))))
+
+; BezierSegment BezierSegment -> Boolean
+; New: True if the segments, that have the same endpoints, follow the same line
+(define (same-segment? s1 s2)
+  (and (or (and (vec= (start-point s1) (start-point s2))
+                (vec= (end-point s1) (end-point s2)))
+           (and (vec= (start-point s1) (end-point s2))
+                (vec= (end-point s1) (start-point s2))))
+       (andmap (lambda (t)
+                 (on-segment? s2 (point-at-time s1 t) (* 2 (boolean-tolerance))))
+               '(0.25 0.5 0.75))))
+
+; BezierSegment BezierSegment -> Boolean
+; New: True if the segments are the same and also go in the same direction
+(define (same-direction? s1 s2)
+  (and (same-segment? s1 s2)
+       (if (vec= (start-point s1) (end-point s1))
+           ; a single curve that closes on itself
+           (eq? (bezier-segment-is-clockwise? s1) (bezier-segment-is-clockwise? s2))
+           (vec= (start-point s1) (start-point s2)))))
+
+; (listof BezierSegment) (listof BezierSegment) -> (listOf Vec)
+; Changed: segments that are the same have no intersections, their nodes are found
+; by shared-nodes
+(define (bezier-intersections ss1 ss2)
+  (append* (for*/list ([a ss1]
+                       [b ss2]
+                       #:unless (same-segment? a b))
+             (segment-intersections a b))))
+
+; (listof Vec) -> (listof Vec)
+; remove duplicates vectors or vectors very close
+(define (remove-duplicates-positions lov [ts (boolean-tolerance)])
+  (define (--remove-1 v1 vs)
+    (filter (lambda (v) (> (vec-length (vec- v v1)) ts))
+            vs))
+  (define (--remove-2 lov acc)
+    (if (null? lov)
+        acc
+        (let ([v1 (car lov)]
+              [vs (cdr lov)])
+          (--remove-2 (--remove-1 v1 vs) (cons v1 acc)))))
+  (reverse (--remove-2 lov null)))
+
+; BezierSegment -> Boolean
+; New: True if the segment can be replaced by the line between its endpoints
+(define (flat? s)
+  (define chord (line-segment (start-point s) (end-point s)))
+  (andmap (lambda (v) (on-segment? chord v (* 2 (precision))))
+          (bezier-segment-control-points s)))
+
+; BezierSegment BezierSegment -> (listOf Vec)
+; produce a list of intersections between two bezier segments.
+; Changed: as before the segments are divided in halves until they are lines, but
+; the same steps are used for every type of segment
+(define (segment-intersections s1 s2)
+  (define (halves s)
+    (if (flat? s) (list s) (split-at-time s 0.5)))
+  (if (not (overlap-bounding-boxes? (points-bounding-box (bezier-segment->list s1))
+                                    (points-bounding-box (bezier-segment->list s2))))
+      '()
+      (match* ((halves s1) (halves s2))
+        [((list _) (list _))
+         (let ([i (segment-intersection (start-point s1) (end-point s1)
+                                        (start-point s2) (end-point s2))])
+           (if i
+               (list i)
+               ; two lines can miss each other by a rounding error when they
+               ; meet at an endpoint
+               (filter (lambda (v) (and (on-segment? s1 v (/ (precision) 10))
+                                        (on-segment? s2 v (/ (precision) 10))))
+                       (append (bezier-segment-endpoints s1)
+                               (bezier-segment-endpoints s2)))))]
+        [(parts1 parts2)
+         (append* (for*/list ([a parts1] [b parts2])
+                    (segment-intersections a b)))])))
+
+; Path Path -> (listof Vec)
+; New: produce the nodes of each path that are also on the other one. Where two
+; paths share a part of their outline these are the points where it begins and ends
+(define (shared-nodes p1 p2)
+  (define (nodes-on a b)
+    (filter (lambda (v)
+              (ormap (lambda (s) (on-segment? s v (boolean-tolerance))) (path-segments b)))
+            (path-nodes a)))
+  (remove-duplicates-positions (append (nodes-on p1 p2) (nodes-on p2 p1))))
+
+;;; Splitting at the intersections
+
+; BezierSegment Vec -> (listof BezierSegment)
+; split the segment at coordinates v.
+; Changed: produces a list with one segment if v is not on the segment or is one
+; of its endpoints, and an empty list if the whole segment is as small as a point.
+; An endpoint very close to v is moved to v, so that the parts of different paths
+; have exactly the same endpoints
+(define (split-at-point s v)
+  (define tolerance (* 2 (boolean-tolerance)))
+  (define start? (near? (start-point s) v tolerance))
+  (define end? (near? (end-point s) v tolerance))
+  (cond [(and start? end? (<= (bezier-segment-length s) (* 2 tolerance))) null]
+        [(or start? end?)
+         (list (bezier-segment-with-endpoints s
+                                              (if start? v (start-point s))
+                                              (if end? v (end-point s))))]
+        [(time-near-point s v tolerance)
+         => (lambda (t)
+              (match (split-at-time s t)
+                [(list (? values s1) (? values s2))
+                 (list (bezier-segment-with-endpoints s1 (start-point s) v)
+                       (bezier-segment-with-endpoints s2 v (end-point s)))]
+                [_ (list s)]))]
+        [else (list s)]))
+
+; (listof BezierSegment) (listof Vec) -> (listof BezierSegment)
+(define (split-segments-with-points ss ints)
+  (foldl (lambda (i acc)
+           (append-map (lambda (s) (split-at-point s i)) acc))
+         ss
+         ints))
+
+;;; Joining the parts
+
+; (listof BezierSegment) (BezierSegment -> Boolean) -> (listof BezierSegment)
+; rotate the segment list until the first segment satisfies the predicate
+(define (cycle-segments-until los pred?)
+  (define-values (before from) (splitf-at los (negate pred?)))
+  (append from before))
+
+; (listof BezierSegment) (listof BezierSegment) -> (listof Path)
+; join the segments of two lists of segments (used for boolean operations).
+; part is the outline that is being joined, from the last segment to the first.
+; Changed: an outline is closed as soon as it comes back to any of its nodes, so
+; outlines that touch in a point are separate paths
+(define (join-segment-parts los1 los2)
+  (define (--join los1 los2 part res)
+    (define (follows? s)
+      (or (null? part) (vec= (start-point s) (end-point (car part)))))
+    (define l1 (cycle-segments-until los1 follows?))
+    (define l2 (cycle-segments-until los2 follows?))
+    (cond [(and (pair? l1) (follows? (car l1)))
+           (--add (car l1) (cdr l1) los2 part res)]
+          [(and (pair? l2) (follows? (car l2)))
+           (--add (car l2) los1 (cdr l2) part res)]
+          [(null? part) (reverse res)]
+          [else (error 'join-segment-parts
+                       "can't close the outline at ~a; does a path cross itself?"
+                       (end-point (car part)))]))
+  (define (--add s los1 los2 part res)
+    (define-values (after from)
+      (splitf-at (cons s part)
+                 (lambda (other) (not (vec= (start-point other) (end-point s))))))
+    (if (null? from)
+        (--join los1 los2 after res)
+        (--join los1 los2 (cdr from)
+                (cons (path (reverse (append after (list (car from)))) #t) res))))
+  (--join los1 los2 null null))
+
+; Path -> Boolean
+; New: True if the path is thinner than the tolerance
+(define (sliver? p)
+  (<= (abs (path-signed-area p)) (* (boolean-tolerance) (path-length p))))
+
+;;; Operations
+
+; Path Path (BezierSegment Path -> Boolean) (BezierSegment Path -> Boolean) -> (listof Path)
+; New: the steps that were repeated in the three operations. bb1 is
+; counter-clockwise. keep1? and keep2? choose the parts of each path to keep from
+; their position in the other path.
+; Where the paths share a part of the outline, it's an edge of the result only if
+; both paths follow it in the same direction, and it's taken once, from bb1
+(define (combine-paths bb1 bb2 keep1? keep2?)
+  (define nodes (shared-nodes bb1 bb2))
+  (define ss1 (split-segments-with-points (path-segments bb1) nodes))
+  (define ss2 (split-segments-with-points (path-segments bb2) nodes))
+  (define ints
+    (remove-duplicates-positions (append nodes (bezier-intersections ss1 ss2))))
+  (define s1 (split-segments-with-points ss1 ints))
+  (define s2 (split-segments-with-points ss2 ints))
+  (define kept1
+    (filter (lambda (s)
+              (define same (filter (curry same-segment? s) s2))
+              (if (null? same)
+                  (keep1? s bb2)
+                  (ormap (curry same-direction? s) same)))
+            s1))
+  (define kept2
+    (filter (lambda (s)
+              (and (not (ormap (curry same-segment? s) s1))
+                   (keep2? s bb1)))
+            s2))
+  (define all1? (= (length kept1) (length s1)))
+  (define all2? (= (length kept2) (length s2)))
+  ; a path that is kept whole is not changed
+  (cond [(and all1? (null? kept2)) (list bb1)]
+        [(and (null? kept1) all2?) (list bb2)]
+        [(and all1? all2? (null? ints)) (list bb1 bb2)]
+        [else (filter (negate sliver?) (join-segment-parts kept1 kept2))]))
+
+; Symbol Path Path -> Void
+; New: raises an error if the arguments are not closed paths
+(define (check-closed-paths name p1 p2)
+  (for ([p (list p1 p2)])
+    (unless (and (path? p) (path-closed? p))
+      (raise-argument-error name "closed path" p))))
+
+; Path (listof Path) -> (listof Path)
+; New: the operations work on a counter-clockwise first path. If p1 is clockwise
+; every path of the result is reversed. (Before every path was given the same
+; direction, so the holes were lost)
+(define (restore-direction p1 ps)
+  (if (clockwise? p1) (map path-reverse ps) ps))
+
+; The three operations take two closed paths that don't cross themselves, made of
+; any type of segment. The outer paths of the result have the direction of p1, the
+; holes have the opposite direction. The list is empty if nothing is left.
+
+; Path Path -> (listof Path)
+; produce a list of paths subtracting the second path from the first
+(define (bezier-subtract p1 p2)
+  (check-closed-paths 'bezier-subtract p1 p2)
+  (restore-direction p1 (combine-paths (c-clockwise p1)
+                                       (clockwise p2)
+                                       (negate midpoint-inside?)
+                                       midpoint-inside?)))
+
+; Path Path -> (listof Path)
+; produce the union of two paths
+(define (bezier-union p1 p2)
+  (check-closed-paths 'bezier-union p1 p2)
+  (restore-direction p1 (combine-paths (c-clockwise p1)
+                                       (c-clockwise p2)
+                                       (negate midpoint-inside?)
+                                       (negate midpoint-inside?))))
+
+; Path Path -> (listof Path)
+; produce the intersection of two paths
+(define (bezier-intersection p1 p2)
+  (check-closed-paths 'bezier-intersection p1 p2)
+  (restore-direction p1 (combine-paths (c-clockwise p1)
+                                       (c-clockwise p2)
+                                       midpoint-inside?
+                                       midpoint-inside?)))
+
+; Tests for the Boolean operations
+(module+ test
+  ; Real ... -> Path
+  ; a closed polygon from the coordinates of its nodes
+  (define (polygon . coordinates)
+    (points->path (let loop ([cs coordinates])
+                    (if (null? cs) null (cons (on (car cs) (cadr cs)) (loop (cddr cs)))))
+                  #t))
+  (define (rectangle x0 y0 x1 y1)
+    (polygon x0 y0 x1 y0 x1 y1 x0 y1))
+  (define (circle cx cy r)
+    (define k (* r 0.5522847))
+    (define (p on-curve? x y) (path-point (vec (+ cx x) (+ cy y)) on-curve?))
+    (points->path (list (p #t r 0) (p #f r k) (p #f k r)
+                        (p #t 0 r) (p #f (- k) r) (p #f (- r) k)
+                        (p #t (- r) 0) (p #f (- r) (- k)) (p #f (- k) (- r))
+                        (p #t 0 (- r)) (p #f k (- r)) (p #f r (- k)))
+                  #t))
+  (define square (rectangle 0 0 100 100))
+  (define (areas ps) (sort (map path-signed-area ps) >))
+  (define (total ps) (apply + (areas ps)))
+  (define (inside? v ps)
+    (odd? (count (lambda (p) (point-inside-path? v p)) ps)))
+
+  ; checks the three operations against the definition, on a grid of points, and
+  ; that the areas add up
+  (define (check-operations a b)
+    (define u (bezier-union a b))
+    (define i (bezier-intersection a b))
+    (define s (bezier-subtract a b))
+    (check-true (andmap path-closed? (append u i s)))
+    (define area-a (abs (path-signed-area a)))
+    (define area-b (abs (path-signed-area b)))
+    (check-= (+ (abs (total u)) (abs (total i))) (+ area-a area-b) 1)
+    (check-= (abs (total s)) (- area-a (abs (total i))) 1)
+    (define bb (combine-bounding-boxes (path-bounding-box a) (path-bounding-box b)))
+    (for* ([n 12] [m 12])
+      (define v (vec (+ (bounding-box-min-x bb) (* (bounding-box-width bb) (/ (+ n 0.437) 12)))
+                     (+ (bounding-box-min-y bb) (* (bounding-box-height bb) (/ (+ m 0.619) 12)))))
+      (define in-a (point-inside-path? v a))
+      (define in-b (point-inside-path? v b))
+      (check-equal? (inside? v u) (or in-a in-b) (format "union at ~a" v))
+      (check-equal? (inside? v i) (and in-a in-b) (format "intersection at ~a" v))
+      (check-equal? (inside? v s) (and in-a (not in-b)) (format "subtract at ~a" v))))
+
+  (test-case "area and direction"
+    (check-= (path-signed-area square) 10000 1e-6)
+    (check-= (path-signed-area (circle 5 7 100)) (* pi 10000) 20)
+    (check-true (clockwise? (path-reverse (circle 0 0 100))))
+    (check-false (clockwise? (c-clockwise (path-reverse square)))))
+
+  (test-case "point inside a path"
+    (define diamond (polygon 0 -50 50 0 0 50 -50 0))
+    ; the horizontal line passes through the nodes
+    (check-true (point-inside-path? (vec 0 0) diamond))
+    (check-false (point-inside-path? (vec 80 0) diamond))
+    (check-false (point-inside-path? (vec 80 50) diamond))
+    (check-false (point-inside-path? (vec 150 100) (circle 0 0 100))))
+
+  (test-case "overlapping squares"
+    (define other (rectangle 50 50 150 150))
+    (check-equal? (bezier-union square other)
+                  (list (polygon 0 0 100 0 100 50 150 50 150 150 50 150 50 100 0 100)))
+    (check-equal? (bezier-subtract square other)
+                  (list (polygon 0 0 100 0 100 50 50 50 50 100 0 100)))
+    (check-equal? (bezier-intersection square other)
+                  (list (polygon 100 50 100 100 50 100 50 50))))
+
+  (test-case "more than one path"
+    (define horizontal (rectangle 0 40 100 60))
+    (define vertical (rectangle 40 0 60 100))
+    (check-equal? (areas (bezier-subtract horizontal vertical)) '(800 800))
+    ; the union of a C and a bar has a hole
+    (define c (polygon 0 0 100 0 100 20 20 20 20 80 100 80 100 100 0 100))
+    (check-equal? (areas (bezier-union c (rectangle 80 0 100 100))) '(10000 -3600))
+    (check-equal? (areas (bezier-union (path-reverse c) (rectangle 80 0 100 100))) '(3600 -10000)))
+
+  (test-case "one path inside the other or apart"
+    (define small (rectangle 20 20 80 80))
+    (define far (rectangle 200 200 300 300))
+    (check-equal? (bezier-union square small) (list square))
+    (check-equal? (bezier-intersection small square) (list small))
+    (check-equal? (bezier-subtract small square) null)
+    (check-equal? (bezier-subtract square small) (list square (path-reverse small)))
+    (check-equal? (bezier-subtract (path-reverse square) small) (list (path-reverse square) small))
+    (check-equal? (bezier-union square far) (list square far))
+    (check-equal? (bezier-subtract square far) (list square))
+    (check-equal? (bezier-intersection square far) null))
+
+  (test-case "shared outlines"
+    (for ([p (list square (circle 0 0 100) closed)])
+      (for ([same (list p (path-reverse p))])
+        (check-equal? (bezier-union p same) (bezier-union p p))
+        (check-= (abs (total (bezier-union p same))) (abs (path-signed-area p)) 1e-6)
+        (check-equal? (bezier-subtract p same) null)))
+    (check-equal? (areas (bezier-union square (rectangle 100 20 200 80))) '(16000))
+    (check-equal? (bezier-intersection square (rectangle 100 20 200 80)) null)
+    (check-equal? (areas (bezier-subtract square (rectangle 0 20 80 80))) '(5200))
+    ; only a corner in common
+    (check-equal? (areas (bezier-union square (rectangle 100 100 200 200))) '(10000 10000)))
+
+  (test-case "curves"
+    (define round (circle 0 0 100))
+    (define true-type
+      (points->path (list (off 0 0) (off 100 0) (off 100 100) (off 0 100)) #t #:quadratic? #t))
+    (for ([pair (list (list (circle 200 200 200) (circle 270 180 150))
+                      (list round (path-reverse (circle 60 30 80)))
+                      ; tangent outside, inside, and to a stem
+                      (list round (circle 200 0 100))
+                      (list round (circle 50 0 50))
+                      (list round (rectangle -100 -150 -60 150))
+                      (list (rectangle -100 -100 100 100) round)
+                      ; almost the same outline
+                      (list round (circle 0.3 0.1 100))
+                      ; the three types of segment
+                      (list closed (rectangle 50 50 250 120))
+                      (list true-type closed)
+                      (list true-type (circle 50 50 45)))])
+      (check-operations (first pair) (second pair))
+      (check-operations (second pair) (first pair))))
+
+  (test-case "only closed paths"
+    (check-exn exn:fail:contract? (lambda () (bezier-union square open)))
+    (check-exn exn:fail:contract? (lambda () (bezier-subtract open square)))
+    (check-exn exn:fail:contract? (lambda () (bezier-intersection square null)))))
+
+;;; ---------------------------------------------------------------------------
+;;; AI-MODIFIED CODE: END
+;;; ---------------------------------------------------------------------------
+
+
 
 
 ;(define segment/c (flat-named-contract 'segment/c (listof vec?)))
@@ -1186,16 +1689,6 @@
 ;(define (end-points c)
 ;  (cons (car c) (last c)))
 ;
-;; Bezier -> Vec
-;; produce the start point of the curve
-;(define (start-point b)
-;  (car b))
-;
-;; Bezier -> Vec
-;; produce the end point of the curve
-;(define (end-point b)
-;  (last b))
-;
 ;; Segment -> (listOf Vec)
 ;; produce the list of off-curve points of the segment
 ;(define (off-curve-points s)
@@ -1232,144 +1725,6 @@
 ;             (values
 ;              (map car stages)
 ;              (reverse (map last stages)))))]))
-;
-;; Segment ClosedBezier -> Boolean
-;; True if the point at time t on the segment is inside the closed Bezier
-;(define (midpoint-inside? s b)
-;      (point-inside-bezier? (point-at s 0.5) b))
-;
-;; (listof Segment) (Segment -> Boolean) -> (listof Segment)
-;; rotate the segment list until the first segment satisfies the predicate
-;(define (cycle-segments-until los pred?)
-;  (define l (length los))
-;  (define (--cycle los n)
-;    (if (or (pred? (car los))
-;            (= n l))
-;        los
-;        (--cycle (append (cdr los) (list (car los)))
-;                 (+ n 1))))
-;  (--cycle los 0))
-;
-;; (listof Segment) (listof Segment) -> Bezier
-;; join the segments of tow list of segments (used for boolean operations)
-;(define (join-segment-parts los1 los2)
-;    (define (--join los1 los2 res)
-;;      (print (apply print-beziers res))
-;;      (newline)
-;;      (print los1)
-;;      (newline)
-;;      (print (car res))
-;;      (newline)
-;      (cond [(and (null? los1) (null? los2))
-;               res]
-;            [(null? los1) (--join (cycle-segments-until los2 
-;                                                        (lambda (s) (vec= (start-point s)
-;                                                                          (end-point (car res)))))
-;                                  los1 
-;                                  res)]
-;            [(closed? (car res))
-;             (--join (cdr los2) los1 (cons (car los2) res))]
-;            [(vec= (start-point (car los1)) 
-;                   (end-point (car res)))
-;               (--join (cdr los1) 
-;                       los2
-;                       (cons (join-beziers (car res) (car los1))
-;                             (cdr res)))]
-;            [else (--join (cycle-segments-until los2 
-;                                                (lambda (s) (vec= (start-point s)
-;                                                                  (end-point (car res)))))
-;                          los1
-;                          res)]))
-;  (--join (cdr los1) los2 (list (car los1))))
-;
-;; Bezier Bezier -> (listof Bezier)
-;; produce a list of Beziers subtracting the second curve from the first
-;(define (bezier-subtract b1 b2)
-;  (let ([bb1 (c-clockwise b1)]
-;        [bb2 (clockwise b2)]
-;        [dir2 (if (clockwise? b1)
-;                 c-clockwise
-;                 clockwise)]
-;        [dir1 (if (clockwise? b1)
-;                  clockwise
-;                  c-clockwise)])
-;    (let ([ints (cubic-bezier-intersections bb1 bb2)])
-;      (if (> (length ints) 1)
-;          (let* ([s1 (split-bezier-with-points bb1 ints)]
-;                 [s2 (split-bezier-with-points bb2 ints)]
-;                 [ss1 (filter (curryr (negate midpoint-inside?) bb2) s1)]
-;                 [ss2 (filter (curryr midpoint-inside? bb1) s2)])
-;            (cond [(null? ss2) (list b1)]
-;                  [(null? ss1) null]
-;                  [(= (length ss1) (length s1))
-;                   (list b1 (dir2 b2))]
-;                  [else (map dir1 (join-segment-parts ss1 ss2))]))
-;                     
-;        
-;          (cond [(andmap (curryr point-inside-bezier? b1) (on-curve-points b2))
-;                 (list b1 (dir2 b2))]
-;                [(andmap (curryr point-inside-bezier? b2) (on-curve-points b1)) 
-;                 null]
-;                [else (list b1)])))))
-;
-;
-;; Bezier Bezier -> (listof Bezier)
-;; produce the union of two bezier curves
-;(define (bezier-union b1 b2)
-;  (let ([bb1 (c-clockwise b1)]
-;        [bb2 (c-clockwise b2)]
-;        [dir (if (clockwise? b1)
-;                 clockwise
-;                 c-clockwise)])
-;    (let ([ints (cubic-bezier-intersections bb1 bb2)])
-;      (if (> (length ints) 1)
-;          (let* ([s1 (split-bezier-with-points bb1 ints)]
-;                 [s2 (split-bezier-with-points bb2 ints)]
-;                 [ss1 (filter (curryr (negate midpoint-inside?) bb2) s1)]
-;                 [ss2 (filter (curryr (negate midpoint-inside?) bb1) s2)])
-;            (cond [(null? ss2) (list b1)]
-;                  [(null? ss1) (list (dir b2))]
-;                  [(= (length ss1) (length s1))
-;                   (list b1 (dir b2))]
-;                  [else (map dir (join-segment-parts ss1 ss2))]))
-;                     
-;        
-;          (cond [(andmap (curryr point-inside-bezier? b1) (on-curve-points bb2))
-;                 (list b1)]
-;                [(andmap (curryr point-inside-bezier? b2) (on-curve-points bb1))
-;                 (list (dir b2))]
-;                [else (list b1 (dir b2))])))))
-;
-;; Bezier Bezier -> (listof Bezier)
-;; produce the intersection of two bezier curves
-;(define (bezier-intersection b1 b2)
-;  (let ([bb1 (c-clockwise b1)]
-;        [bb2 (c-clockwise b2)]
-;        [dir (if (clockwise? b1)
-;                 clockwise
-;                 c-clockwise)])
-;    (let ([ints (cubic-bezier-intersections bb1 bb2)])
-;      (if (> (length ints) 1)
-;          (let* ([s1 (split-bezier-with-points bb1 ints)]
-;                 [s2 (split-bezier-with-points bb2 ints)]
-;                 [ss1 (filter (curryr midpoint-inside? bb2) s1)]
-;                 [ss2 (filter (curryr midpoint-inside? bb1) s2)])
-;            (cond [(and (null? ss2) (null? ss1)) null]
-;                  [(null? ss1) (list (dir b2))]
-;                  [(null? ss2) (list b1)]
-;                  [(= (length ss1) (length s1)) (list b1)]
-;                  [else (map dir (join-segment-parts ss1 ss2))]))
-;                     
-;        
-;          (cond [(andmap (curryr point-inside-bezier? b1) (on-curve-points bb2))
-;                 (list (dir b2))]
-;                [(andmap (curryr point-inside-bezier? b2) (on-curve-points bb1))
-;                 (list b1)]
-;                [else null])))))
-;               
-;
-;
-;
 ;
 ;; Bezier Bezier -> (listof Bezier)
 ;; produce a list of Beziers subtracting the second curve from the first
@@ -1518,81 +1873,6 @@
 ;           null
 ;           s)))
 ;
-;; Bezier (listof Vec) -> (listof Segments)
-;(define (split-bezier-with-points b ints)
-;  (foldl (lambda (i acc)
-;           (append*
-;            (map (lambda (s)
-;                   (let-values ([(s1 s2) (split-at-point s i)])
-;                     
-;                     (cond [(and (null? s1) (null? s2)) (list s)]
-;                           [(null? s1) (list s2)]
-;                           [(null? s2) (list s1)]
-;                           
-;                         
-;                           [else (list (append (drop-right s1 1)
-;                                               (list i))
-;                                       (cons i (cdr s2)))])))
-;                 acc)))
-;         (segments b)
-;         ints))
-;
-;
-;; Segment Vec -> (Segment or Null) (Segment or Null)
-;; split the segment at coordinates v
-;(define (split-at-point s v)
-;  (cond [(line-segment? s) (split-line-segment-at-point s v)]
-;        [else (split-curve-segment-at-point s v)]))
-;  
-;
-;; LineSegment Vec -> (Segment or Null) (Segment or Null)
-;(define (split-line-segment-at-point s v)
-;  (let ([ep (end-points s)])
-;    (cond [(vec-approx= (car ep) v)
-;           (values null s)]
-;          [(vec-approx= (cdr ep) v)
-;           (values s null)]
-;          [else (let* ([d1 (vec- (cdr ep) (car ep))]
-;                       [d2 (vec- v (car ep))])
-;                  
-;                  (if (parameterize ([precision 1])
-;                        (and
-;                         (>= (vec-length d1) (vec-length d2))
-;                         (vec-approx= (vec* d1 
-;                                            (/ (vec-length d2)
-;                                               (vec-length d1))) 
-;                                      d2)))
-;                      (values (list (car ep) (car ep) v v)
-;                              (list v v (cdr ep) (cdr ep)))
-;                      (values null null)))])))
-;    
-;  
-;
-;
-;; Segment Vec -> (Segment or Null) (Segment or Null)
-;; Split a segment at coordinates v
-;(define (split-curve-segment-at-point s v)
-;  (letrec ([aux (lambda (s1 start end)
-;                  (cond [(< (vec-length (vec- (car s1) v)) 3) start]
-;                        [(< (vec-length (vec- (last s1) v)) 3) end]
-;                        [(not (inside-bounding-box? v (segment-bounding-box s1))) #f]
-;                        [else (let-values ([(a b) (split s1 0.5)])
-;                                (let ([fa (aux a start (+ start (* 0.5 (- end start))))])
-;                                  (if fa fa
-;                                      (aux b (+ start (* 0.5 (- end start))) end))))]))])
-;    (let ([f (aux s 0 1)])
-;      (if f 
-;          (let-values ([(s1 s2) (split s f)])
-;            (values (if (null? s1)
-;                        null
-;                        (reverse (cons v (cdr (reverse s1)))))
-;                    (if (null? s2)
-;                        null
-;                        (cons v (cdr s2)))))
-;            
-;            (values null null)))))
-;
-;
 ;; Bezier ... -> Bezier
 ;; produce a bezier joining beziers, if endpoints are equal
 ;(define (join-beziers s1 . ss)
@@ -1666,15 +1946,6 @@
 ;           (apply combine-bounding-boxes (map segment-bounding-box ss)))]))
 ;
 ;
-;; Bezier Natural Natural -> Real
-;; produce the 'signed' area of a bezier (positive if counter-clockwise) of nth order
-;; every segment of a bezier is reduced to a polygon of s sides
-;(define (bezier-signed-area b [n 3] [s 200])
-;  (foldl + 0
-;         (map (lambda (se) (signed-polygonal-area (polygonize-segment se s)))
-;              (segments b n))))
-;
-;
 ;; Bezier Natural Natural -> PositiveReal
 ;; produce the area of a bezier (positive if counter-clockwise) of nth order
 ;; every segment of a bezier is reduced to a polygon of s sides
@@ -1682,119 +1953,6 @@
 ;  (abs (bezier-signed-area b n s)))
 ;
 ;
-;; Bezier -> Boolean
-;; check if the orientation of a bezier of nth order is clockwise
-;; every segment of a bezier is reduced to a polygon of s sides
-;(define (clockwise? b)
-;  (< (signed-polygonal-area b) 0))
-;
-;; ClosedBezier -> ClosedBezier
-;; produces a new clockwise bezier 
-;(define (clockwise b)
-;  (if (clockwise? b) b (reverse b)))
-;
-;; ClosedBezier -> ClosedBezier
-;; produces a new counter-clockwise bezier 
-;(define (c-clockwise b)
-;  (if (not (clockwise? b)) b (reverse b)))
-;
-;; Vec ClosedBezier -> Boolean
-;; true if the point represented by vec is inside the bezier (or on the boundary)
-;(define (point-inside-bezier? v b)
-;  (let ([ints (bezier-intersect-hor (vec-y v) b)])
-;    (if (null? ints)
-;        #f
-;        (if (or
-;             (odd? 
-;              (length
-;               (filter (lambda (i)
-;                         (>= (vec-x v) (vec-x i)))
-;                       ints)))
-;             (odd?
-;              (length 
-;               (filter (lambda (i)
-;                         (>= (vec-x i) (vec-x v)))
-;                       ints))))
-;            #t
-;            #f))))
-;
-;; CubicBezier CubicBezier -> (listOf Vec)
-;(define (cubic-bezier-intersections b1 b2)
-;  (let* ([ss1 (segments b1 3)]
-;         [ss2 (segments b2 3)]
-;         [cs (apply append
-;                    (map (lambda (a)
-;                           (map (lambda (b) (list a b))
-;                                ss2))
-;                         ss1))])
-;    (remove-duplicates-positions 
-;     (flatten (map (lambda (c) (apply cubic-segment-intersections c))
-;                  cs)))))
-;
-;; (listof Vec) -> (listof Vec)
-;; remove duplicates vectors or vectors very close
-;(define (remove-duplicates-positions lov [ts 1])
-;  (define (--remove-1 v1 vs)
-;    (filter (lambda (v) (> (vec-length (vec- v v1)) ts))
-;            vs))
-;  (define (--remove-2 lov acc)
-;    (if (null? lov)
-;        acc
-;        (let ([v1 (car lov)]
-;              [vs (cdr lov)])
-;          (--remove-2 (--remove-1 v1 vs) (cons v1 acc)))))
-;  (reverse (--remove-2 lov null)))
-;
-;; CubicSegment CubicSegment -> (listOf Vec)
-;; produce a list of intersections between two bezier segments
-;(define (cubic-segment-intersections s1 s2)
-;  (if (or (andmap vec= s1 s2)
-;          (andmap vec= s1 (reverse s2)))
-;          (end-points s1)
-;  ;(remove-duplicates-positions
-;      (let ([bb1 (segment-bounding-box s1)]
-;            [bb2 (segment-bounding-box s2)]
-;            [ep1 (end-points s1)]
-;            [ep2 (end-points s2)])
-;        (if (not (overlap-bounding-boxes? bb1 bb2))
-;            '()
-;            (cond [(and (line-segment? s1)
-;                        (line-segment? s2))
-;                   (let ([i (segment-intersection (car ep1) (cdr ep1)
-;                                                  (car ep2) (cdr ep2))])
-;                     (if i i '()))]
-;                  [(line-segment? s1)
-;                   (line-segment-intersections s1 s2)]
-;                  [(line-segment? s2)
-;                   (line-segment-intersections s2 s1)]
-;                  [(and (end-points-at-extrema? s1)
-;                        (< (vec-length (vec- (car ep1) (cdr ep1)))
-;                           0.002))    
-;                   (let ([i (segment-intersection (car ep1) (cdr ep1)
-;                                                  (car ep2) (cdr ep2))])
-;                     (if i (list i) '()))]
-;                  [(and (end-points-at-extrema? s2)
-;                        (< (vec-length (vec- (car ep2) (cdr ep2)))
-;                           0.002))
-;                   (let ([i (segment-intersection (car ep1) (cdr ep1)
-;                                                  (car ep2) (cdr ep2))])
-;                     (if i (list i) '()))]
-;                  [else 
-;                   (append 
-;                    (if (or (vec= (start-point s1) (start-point s2))
-;                            (vec= (start-point s1) (end-point s2)))
-;                        (list (start-point s1))
-;                        null)
-;                    (if (or (vec= (end-point s1) (start-point s2))
-;                            (vec= (end-point s1) (end-point s2)))
-;                        (list (end-point s1))
-;                        null)
-;                    (cubic-bezier-intersections 
-;                     (call-with-values (lambda () (split s1 0.5)) join-beziers)
-;                     (call-with-values (lambda () (split s2 0.5)) join-beziers)))
-;                   ])))));)
-;
-;    
 ;; Segment Segment -> (listOf Vec)
 ;; produce a list of intersections between the straight segment and the curved segment
 ;(define (line-segment-intersections l s)
@@ -1813,27 +1971,6 @@
 ;                   (segment-intersect-hor 0 ts)))))
 ;    
 ;
-;
-;; Real Segment -> (listOf Vec)
-;; produce the list of intesection between the Bezier segment and the horizontal line y=h
-;(define (segment-intersect-hor h s)
-;  (remove-duplicates
-;   (let* ([ep (end-points s)]
-;          [vd (vec- (cdr ep) (car ep))]
-;          [bb (segment-bounding-box s)])
-;       (cond [(or (< h (vec-y (car bb)))
-;                  (> h (vec-y (cdr bb))))
-;              null]
-;             [(= (vec-y (car ep)) h) (list (car ep))]
-;             [(= (vec-y (cdr ep)) h) (list (cdr ep))]
-;             [(and (end-points-at-extrema? s)
-;                   (< (vec-length vd) 0.002)
-;                   (pass-through-hor? h (car ep) (cdr ep)))
-;              (list (intersect-hor h (car ep) (cdr ep)))]
-;             [else (let-values ([(sa sb) (split s 0.5)])
-;                     (append (segment-intersect-hor h sa)
-;                             (segment-intersect-hor h sb)))]))))
-;  
 ;
 ;; Number Segment -> (listOf Vec)
 ;; produce the list of intesection between the Bezier segment and the vertical line x=v
