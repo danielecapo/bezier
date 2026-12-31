@@ -335,12 +335,14 @@
         [mc1 (vec3 (trans-mat-x m2) (trans-mat-yx m2) 0)]
         [mc2 (vec3 (trans-mat-xy m2) (trans-mat-y m2) 0)]
         [mc3 (vec3 (trans-mat-x-offset m2) (trans-mat-y-offset m2) 1)])
+    ; AI-WRITTEN CODE: the order of the results follows the fields of trans-mat,
+    ; with the two offsets at the end
     (trans-mat (dot-prod-3 mc1 mr1)
                (dot-prod-3 mc2 mr1)
-               (dot-prod-3 mc3 mr1)
                (dot-prod-3 mc1 mr2)
                (dot-prod-3 mc2 mr2)
-               (dot-prod-3 mc3 mr3))))
+               (dot-prod-3 mc3 mr1)
+               (dot-prod-3 mc3 mr2))))
 
 ; TransformationMatrix Vec3 -> Vec3
 (define (trans-mat-vec* m v)
