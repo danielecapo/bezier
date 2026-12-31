@@ -359,11 +359,15 @@
                    (list (/ (axis-proc p0) (- (axis-proc p0) (axis-proc p1)))))))]
     [(quadratic-segment p0 p1 p2)
      (let ([axis-proc (if (symbol=? axis 'x) vec-x vec-y)])
-       (filter (lambda (x) (and (>= x 0) (<= x 1)))
-               (quadratic-solutions
-                (+ (axis-proc p0) (* -2 (axis-proc p1)) (axis-proc p2))
-                (* 2 (- (axis-proc p1) (axis-proc p0)))
-                (axis-proc p0))))]))
+       ; AI-written fix: without this check a segment that is constant on the
+       ; axis has no equation to solve and causes a division by zero
+       (if (= (axis-proc p0) (axis-proc p1) (axis-proc p2))
+           (list)
+           (filter (lambda (x) (and (>= x 0) (<= x 1)))
+                   (quadratic-solutions
+                    (+ (axis-proc p0) (* -2 (axis-proc p1)) (axis-proc p2))
+                    (* 2 (- (axis-proc p1) (axis-proc p0)))
+                    (axis-proc p0)))))]))
     
      
 
@@ -826,14 +830,11 @@
       (list (open-path left) (open-path right))))
 
 ; BezierSegment (or 'x 'y) -> (Listof Real)
-; Like find-extremes but produces an empty list for lines, and for curves whose
-; derivative is constant on the axis (find-extremes divides by zero on them)
+; Like find-extremes but produces an empty list for lines
 (define (segment-extreme-times s axis)
-  (cond [(line-segment? s) null]
-        [(apply = (map (if (symbol=? axis 'x) vec-x vec-y)
-                       (bezier-segment->list (bezier-derivative s))))
-         null]
-        [else (find-extremes s axis)]))
+  (if (line-segment? s)
+      null
+      (find-extremes s axis)))
 
 ; Path (or 'x 'y) -> (Listof (cons Natural Real))
 ; Produces the extremes of the curves in the path, each one as the index of the
@@ -1002,8 +1003,15 @@
     (define arch (path (list line (cubic-segment (vec 100 0) (vec 100 100) (vec 0 100) (vec 0 0))) #t))
     (check-equal? (path-find-extremes arch 'y) (list (cons 1 1/2)))
     (check-equal? (path-bounding-box arch) (cons (vec 0 0) (vec 100 75)))
-    ; evenly spaced x coordinates: find-extremes fails on this segment
-    (define even (path (list (cubic-segment (vec 0 0) (vec 100 300) (vec 200 -300) (vec 300 0))) #f))
+    ; evenly spaced coordinates on one axis
+    (define even-x (cubic-segment (vec 0 0) (vec 100 300) (vec 200 -300) (vec 300 0)))
+    (define even-y (cubic-segment (vec 0 0) (vec 300 100) (vec -300 200) (vec 0 300)))
+    (check-equal? (find-extremes even-x 'x) null)
+    (check-equal? (find-extremes even-y 'y) null)
+    (check-equal? (length (find-extremes even-y 'x)) 2)
+    (define even (path (list even-x) #f))
+    (for ([s (list even-x even-y)])
+      (check-equal? (bezier-segment-bounding-box s) (path-bounding-box (path (list s) #f))))
     (check-equal? (path-find-extremes even 'x) null)
     (check-equal? (length (path-find-extremes even 'y)) 2)
     ; compared with many points along the curves
