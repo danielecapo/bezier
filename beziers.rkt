@@ -201,67 +201,82 @@
             (list (cubic-segment p0 p01 p10 p)
                   (cubic-segment p p23 p32 p3)))])]))
 
-; CubicSegment Vec -> Real
-; Produces the time t for which B(t)
-; (where B is the Cubic Bezier segment) is the given point
-(define (time-at-point-cubic b p [precision 1])
-  (define (nearest b p lower upper)
-    (let ([d0 (vec-length (vec- p (point-at-time b lower)))]
-          [d1 (vec-length (vec- p (point-at-time b upper)))])
-      (if (> d0 d1) upper lower)))
-    
-  (define (find-nearest b p lower upper iterations)
-    ;(display iterations)
-    (let* ([n (nearest b p lower upper)]
-           [d (vec-length (vec- p (point-at-time b n)))])
-      (cond [(= iterations 40) +nan.0]
-            [(and (= 0 precision) (= d 0) n)]
-            [(< d precision) n]
-            [else
-             (if (= n lower)
-                 (find-nearest b p lower (+ lower (/ (- upper lower) 2.0)) (+ iterations 1))
-                 (find-nearest b p (+ lower (/ (- upper lower) 2.0)) upper (+ iterations 1)))])))
-  (find-nearest b p 0 1 0))
-          
+;;; AI-WRITTEN CODE: BEGIN (time-at-point)
+
+; (Listof Real) Real -> Real
+; Produces the value at time t of the Bezier polynomial with the given
+; coefficients, without the rounding that vec does
+(define (bezier-value cs t)
+  (if (null? (cdr cs))
+      (car cs)
+      (bezier-value (map (lambda (a b) (+ a (* t (- b a))))
+                         (drop-right cs 1)
+                         (cdr cs))
+                    t)))
+
+; (or QuadraticSegment CubicSegment) Vec Real -> Real
+; Produces the time t for which B(t) is the given point, or +nan.0 if no
+; time gives a point within tolerance.
+; Between two consecutive extremes a coordinate only grows or only shrinks, so
+; there is at most one time where it has the value we look for, and bisection
+; finds it. The times found on both axes are candidates, the nearest one wins
+(define (curve-time-at-point b p tolerance)
+  (define points (bezier-segment->list b))
+  (define xs (map vec-x points))
+  (define ys (map vec-y points))
+  (define (distance t)
+    (sqrt (+ (sqr (- (bezier-value xs t) (vec-x p)))
+             (sqr (- (bezier-value ys t) (vec-y p))))))
+  (define (bisect cs n lower upper)
+    (define growing? (< (bezier-value cs lower) (bezier-value cs upper)))
+    (for/fold ([lo lower] [hi upper] #:result (/ (+ lo hi) 2.0))
+              ([_ 50])
+      (define middle (/ (+ lo hi) 2.0))
+      (if (eq? growing? (< (bezier-value cs middle) n))
+          (values middle hi)
+          (values lo middle))))
+  (define (candidates cs n axis)
+    (define limits (sort (append '(0 1) (find-extremes b axis)) <))
+    (append limits
+            (for/list ([lower limits]
+                       [upper (cdr limits)]
+                       #:when (let ([v1 (bezier-value cs lower)]
+                                    [v2 (bezier-value cs upper)])
+                                (< (min v1 v2) n (max v1 v2))))
+              (bisect cs n lower upper))))
+  (define nearest
+    (argmin distance (append (candidates xs (vec-x p) 'x)
+                             (candidates ys (vec-y p) 'y))))
+  (if (<= (distance nearest) tolerance) nearest +nan.0))
+
+; LineSegment Vec Real -> Real
+; Produces the time t for which B(t) is the given point, or +nan.0 if the
+; point is farther than tolerance from the line segment
+(define (line-time-at-point b p tolerance)
+  (match-define (line-segment p0 p1) b)
+  (define d (vec- p1 p0))
+  (define d2 (dot-prod d d))
+  ; the nearest point of the line is the projection of p
+  (define t (if (= d2 0)
+                0
+                (max 0 (min 1 (/ (dot-prod (vec- p p0) d) d2)))))
+  (define dx (- (+ (vec-x p0) (* t (vec-x d))) (vec-x p)))
+  (define dy (- (+ (vec-y p0) (* t (vec-y d))) (vec-y p)))
+  (if (<= (sqrt (+ (sqr dx) (sqr dy))) tolerance) t +nan.0))
 
 ; BezierSegment Vec -> Real
-; Produces the time t for which B(t) is the given point
+; Produces the time t for which B(t) is the given point, or +nan.0 if the point
+; is not on the segment.
+; The coordinates of a Vec are rounded, so a point is on a line or a quadratic
+; when it is within 10 times precision; for cubics the tolerance is 1 unit
 (define (time-at-point b p)
   (match b
-    [(line-segment p0 p1)
-     (let* ([p-p0 (vec- p p0)]
-            [p1-p0 (vec- p1 p0)]
-            [tx (/ (vec-x p-p0) (vec-x p1-p0))]
-            [ty (/ (vec-y p-p0) (vec-y p1-p0))])
-       (if (= tx ty)
-           (if (or (< tx 0) (> tx 1))
-               +nan.0
-               tx)
-           +nan.0))]
-     [(quadratic-segment p0 p1 p2)
-      (let* ([a (vec+ p0 (vec* p1 -2) p2)]
-             [b (vec* (vec- p1 p0) 2)]
-             [c (vec- p0 p)]
-             [tx (quadratic-solutions (vec-x a) (vec-x b) (vec-x c))]
-             [ty (quadratic-solutions (vec-y a) (vec-y b) (vec-y c))])
-        (match (list tx ty)
-          [(list (list) _) +nan.0]
-          [(list _ (list)) +nan.0]
-          [(list-no-order (list t)
-                          (list ty1 ty2))
-           (if (or (= t ty1) (= t ty2))
-               t
-               +nan.0)]
-          [(list (list tx1 tx2) (list ty1 ty2))
-           (cond [(or (= tx1 ty1) (= tx1 ty2))
-                  tx1]
-                 [(or (= tx2 ty1) (= tx2 ty2))
-                  tx2]
-                 [else +nan.0])]
-          [_ +nan.0]))]
-    [(cubic-segment _ _ _ _)
-     (time-at-point-cubic b p)]
+    [(line-segment _ _) (line-time-at-point b p (* 10 (precision)))]
+    [(quadratic-segment _ _ _) (curve-time-at-point b p (* 10 (precision)))]
+    [(cubic-segment _ _ _ _) (curve-time-at-point b p 1)]
     [_ (error "Object is not a valid Bezier segment")]))
+
+;;; AI-WRITTEN CODE: END (time-at-point)
 
 
 ; (or QuadraticSegment CubicSegment) -> Real
@@ -1023,6 +1038,32 @@
                     (append-map (lambda (s) (bezier-segment-polygonize s 1000)) (path-segments p)))))
       (for ([side (list bounding-box-min-x bounding-box-min-y bounding-box-max-x bounding-box-max-y)])
         (check-= (side bb) (side sampled) 0.01))))
+
+  (test-case "time at point"
+    (define (check-time s t)
+      (check-= (time-at-point s (point-at-time s t)) t 0.001))
+    (define segments
+      (list (line-segment (vec 0 0) (vec 100 50))
+            (line-segment (vec 5 0) (vec 5 100))
+            (line-segment (vec 0 5) (vec 100 5))
+            quad
+            (quadratic-segment (vec 5 0) (vec 5 20) (vec 5 100))
+            (quadratic-segment (vec 0 5) (vec 20 5) (vec 100 5))
+            (quadratic-segment (vec 0 0) (vec 10 20) (vec 20 40))
+            cubic
+            (cubic-segment (vec 5 0) (vec 5 20) (vec 5 50) (vec 5 100))
+            (cubic-segment (vec 0 0) (vec 100 300) (vec 200 -300) (vec 300 0))))
+    (for* ([s segments] [t '(0 0.1 1/3 0.5 0.77 1)])
+      (check-time s t))
+    (for ([s segments])
+      (check-true (nan? (time-at-point s (vec 500 500)))))
+    ; on the line or on the curve, but beyond the end
+    (check-true (nan? (time-at-point (first segments) (vec 200 100))))
+    (check-true (nan? (time-at-point (fifth segments) (vec 5 101))))
+    ; all the points coincide
+    (define dot (line-segment (vec 1 1) (vec 1 1)))
+    (check-equal? (time-at-point dot (vec 1 1)) 0)
+    (check-true (nan? (time-at-point dot (vec 2 1)))))
 
   (test-case "marked points"
     (define points
