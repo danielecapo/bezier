@@ -54,11 +54,8 @@
   [bezier-segment-split-at-extrema (-> bezier-segment/c path?)]
   [bezier-segment-length (-> bezier-segment/c (and/c real? (not/c negative?)))]
   [bezier-segment-polygonize (-> bezier-segment/c exact-positive-integer? (listof vec?))]
-  ; the next two procedures don't work with lines yet
-  [bezier-segment-polygonize-regular (-> (or/c quadratic-segment? cubic-segment?)
-                                         exact-positive-integer?
-                                         (listof vec?))]
-  [time-for-length (->* ((or/c quadratic-segment? cubic-segment?) (and/c real? positive?))
+  [bezier-segment-polygonize-regular (-> bezier-segment/c exact-positive-integer? (listof vec?))]
+  [time-for-length (->* (bezier-segment/c (and/c real? positive?))
                         ((and/c real? positive?))
                         real?)]
   [bezier-segment-roots (->* ((or/c line-segment? quadratic-segment?))
@@ -73,6 +70,8 @@
   [bezier-segment-signed-area (-> bezier-segment/c real?)]
   [bezier-segment-is-clockwise? (-> bezier-segment/c boolean?)]
   [segment-intersect-hor (-> real? bezier-segment/c (listof real?))]
+  [segment-intersections (-> bezier-segment/c bezier-segment/c (listof vec?))]
+  [bezier-intersections (-> (listof bezier-segment/c) (listof bezier-segment/c) (listof vec?))]
   ; Paths
   [struct path ((segments (non-empty-listof bezier-segment/c))
                 (closed? boolean?))]
@@ -255,12 +254,13 @@
 ; Produces the value at time t of the Bezier polynomial with the given
 ; coefficients, without the rounding that vec does
 (define (bezier-value cs t)
-  (if (null? (cdr cs))
-      (car cs)
-      (bezier-value (map (lambda (a b) (+ a (* t (- b a))))
-                         (drop-right cs 1)
-                         (cdr cs))
-                    t)))
+  (cond [(null? (cdr cs)) (car cs)]
+        ; exactly the last endpoint: with inexact numbers a + (b - a) can differ from b
+        [(= t 1) (last cs)]
+        [else (bezier-value (map (lambda (a b) (+ a (* t (- b a))))
+                                 (drop-right cs 1)
+                                 (cdr cs))
+                            t)]))
 
 ; (or QuadraticSegment CubicSegment) Vec Real -> Real
 ; Produces the time t for which B(t) is the given point, or +nan.0 if no
@@ -368,14 +368,18 @@
 ; BezierSegment Integer -> Listof Vec
 ; Produces a list of Vec representing the bezier segment as a polygon
 ; The list of points divides the bezier segment evenly
+; AI-written fix: works with lines too, always produces n + 1 points, and the
+; precision depends on the length of the parts, so small segments are divided evenly
 (define (bezier-segment-polygonize-regular b n)
-  (let ([sl (bezier-segment-length b)]
-        [endpoints (bezier-segment-endpoints b)])
+  (let* ([sl (bezier-segment-length b)]
+         [part (/ sl n)]
+         [endpoints (bezier-segment-endpoints b)])
     (append
-     (cons (car endpoints)
-           (map (lambda (l)
-                (point-at-time b (quadratic-cubic-time-for-length b l)))
-                (cdr (range 0 sl (/ sl n)))))
+     (list (car endpoints))
+     (for/list ([i (in-range 1 n)])
+       (if (= sl 0)
+           (car endpoints)
+           (point-at-time b (time-for-length b (* i part) (/ part 1000)))))
      (cdr endpoints))))
     
 ;  (map (lambda (t) (point-at-time b t))
@@ -400,10 +404,12 @@
   (find-nearest 0 1 0))
 
 ; BezierSegment PositiveReal PositiveReal -> Real
+; Produces the time t when the segment reaches the given length
 (define (time-for-length b l [precision 1])
   (match b
-    [(line-segment p0 p1)
-     (vec+ (vec* b (/ l (bezier-segment-length b))) p0)]
+    ; AI-written fix: it raised an error
+    [(line-segment _ _)
+     (/ l (bezier-segment-length b))]
     [(or (struct quadratic-segment _) (struct cubic-segment _))
      (quadratic-cubic-time-for-length b l precision)]
     [_ (error "Object is not a valid Bézier Segment")]))
@@ -1311,6 +1317,25 @@
       (check-= (path-length result) (path-length p) 0.1)
       (check-equal? (path-split-at-extrema result) result)))
 
+  (test-case "time for length and regular polygons"
+    (check-equal? (time-for-length line 25) 1/4)
+    (check-= (time-for-length quad (bezier-segment-length quad)) 1 0.001)
+    (define dot (line-segment (vec 1 1) (vec 1 1)))
+    (check-equal? (bezier-segment-polygonize-regular dot 2) (make-list 3 (vec 1 1)))
+    (check-equal? (bezier-segment-polygonize-regular line 4)
+                  (list (vec 0 0) (vec 25 0) (vec 50 0) (vec 75 0) (vec 100 0)))
+    (for* ([s (list line quad cubic (scale cubic 1/100))] [n '(1 2 7 12)])
+      (define points (bezier-segment-polygonize-regular s n))
+      (check-equal? (length points) (+ n 1))
+      ; the parts of the curve between the points have the same length
+      (for ([v points] [i (in-naturals)])
+        (define t (time-at-point s v))
+        (check-= (cond [(= i 0) 0]
+                       [(= i n) (bezier-segment-length s)]
+                       [else (bezier-segment-length (first (split-at-time s t)))])
+                 (* i (/ (bezier-segment-length s) n))
+                 (/ (bezier-segment-length s) 500)))))
+
   (test-case "time at point"
     (define (check-time s t)
       (check-= (time-at-point s (point-at-time s t)) t 0.001))
@@ -1521,13 +1546,12 @@
            (vec= (start-point s1) (start-point s2)))))
 
 ; (listof BezierSegment) (listof BezierSegment) -> (listOf Vec)
-; Changed: segments that are the same have no intersections, their nodes are found
-; by shared-nodes
+; produce the intersections between the segments of two lists, for example the
+; segments of two paths (see segment-intersections). Every point is listed once
 (define (bezier-intersections ss1 ss2)
-  (append* (for*/list ([a ss1]
-                       [b ss2]
-                       #:unless (same-segment? a b))
-             (segment-intersections a b))))
+  (remove-duplicates-positions
+   (append* (for*/list ([a ss1] [b ss2])
+              (segment-intersections a b)))))
 
 ; (listof Vec) -> (listof Vec)
 ; remove duplicates vectors or vectors very close
@@ -1544,21 +1568,118 @@
   (reverse (--remove-2 lov null)))
 
 ; BezierSegment -> Boolean
-; New: True if the segment can be replaced by the line between its endpoints
+; New: True if the segment can be replaced by the line between its endpoints.
+; A segment much smaller than the tolerance is always flat: around a sharp turn the
+; coordinates are rounded and dividing it again would never make it a line
 (define (flat? s)
   (define chord (line-segment (start-point s) (end-point s)))
-  (andmap (lambda (v) (on-segment? chord v (* 2 (precision))))
-          (bezier-segment-control-points s)))
+  (define small (/ (boolean-tolerance) 10))
+  (or (andmap (lambda (v) (on-segment? chord v (* 2 (precision))))
+              (bezier-segment-control-points s))
+      (match (points-bounding-box (bezier-segment->list s))
+        [(cons (vec x0 y0) (vec x1 y1))
+         (and (<= (- x1 x0) small) (<= (- y1 y0) small))])))
+
+; Contact
+; (contact Real Vec Boolean)
+; New: a point where two segments meet, with its time on the first segment.
+; endpoint? is true if the point is an endpoint of one of the segments
+(struct contact (time position endpoint?))
 
 ; BezierSegment BezierSegment -> (listOf Vec)
-; produce a list of intersections between two bezier segments.
+; produce a list of intersections between two bezier segments, ordered from the
+; start to the end of the first one.
+; Changed: every intersection is listed once, also where the segments only touch.
+; If the segments share a part of their line, the points are the two ends of
+; that part. Points closer than the tolerance are the same point
+(define (segment-intersections s1 s2)
+  (define tolerance (boolean-tolerance))
+  ; True if s1 follows s2 all the way between the two contacts
+  (define (together? c1 c2)
+    (andmap (lambda (v) (on-segment? s2 v tolerance)) (between c1 c2)))
+  (define (between c1 c2)
+    (define t1 (contact-time c1))
+    (define t2 (contact-time c2))
+    (map (lambda (f) (point-at-time s1 (+ t1 (* f (- t2 t1))))) '(1/4 1/2 3/4)))
+  (define (sort-contacts cs)
+    (sort cs < #:key contact-time))
+  (define (contact-at v endpoint?)
+    (contact (nearest-time s1 v) v endpoint?))
+  ; the endpoints of each segment that are on the other one
+  (define (touching-endpoints)
+    (append (for/list ([t '(0 1)]
+                       [v (bezier-segment-endpoints s1)]
+                       #:when (on-segment? s2 v tolerance))
+              (contact t v #t))
+            (for/list ([v (bezier-segment-endpoints s2)]
+                       #:when (on-segment? s1 v tolerance))
+              (contact-at v #t))))
+  ; (listof Contact) -> (listof Vec)
+  ; the ends of the parts that the segments share
+  (define (shared-ends cs)
+    (if (null? cs)
+        null
+        (append*
+         (for/list ([c1 cs] [c2 (cdr cs)])
+           (define v (contact-position c1))
+           (if (and (ormap (lambda (other) (not (near? v other tolerance)))
+                           (cons (contact-position c2) (between c1 c2)))
+                    (together? c1 c2))
+               (list v (contact-position c2))
+               null)))))
+  ; (listof Contact) -> (listof (listof Contact))
+  ; where the segments are almost parallel the crossings found are many: group
+  ; together the ones that belong to the same intersection
+  (define (group-contacts cs)
+    (reverse
+     (map reverse
+          (for/fold ([groups null]) ([c cs])
+            (if (and (pair? groups) (together? (caar groups) c))
+                (cons (cons c (car groups)) (cdr groups))
+                (cons (list c) groups))))))
+  ; (listof Contact) -> Vec
+  (define (group-position cs)
+    (define v (contact-position (first cs)))
+    (cond [(findf contact-endpoint? cs) => contact-position]
+          [(andmap (lambda (c) (near? v (contact-position c) tolerance)) cs) v]
+          [else (point-at-time s1 (/ (+ (contact-time (first cs)) (contact-time (last cs))) 2))]))
+  (cond [(not (segments-overlap-boxes? s1 s2 tolerance)) null]
+        [else
+         (define touching (sort-contacts (touching-endpoints)))
+         (define shared (shared-ends touching))
+         (remove-duplicates-positions
+          (if (pair? shared)
+              shared
+              (map group-position
+                   (group-contacts
+                    (sort-contacts
+                     (append touching
+                             (map (lambda (v) (contact-at v #f))
+                                  (segment-crossings s1 s2))))))))]))
+
+; BezierSegment Vec -> Real
+; New: produces the time of the point of the segment nearest to v, that is on the
+; segment or very close to it
+(define (nearest-time s v)
+  ((if (line-segment? s) line-time-at-point curve-time-at-point) s v +inf.0))
+
+; BezierSegment BezierSegment Real -> Boolean
+; New: False if the segments are certainly farther than the tolerance
+(define (segments-overlap-boxes? s1 s2 tolerance)
+  (define margin (vec tolerance tolerance))
+  (match-define (cons v0 v1) (points-bounding-box (bezier-segment->list s1)))
+  (overlap-bounding-boxes? (cons (vec- v0 margin) (vec+ v1 margin))
+                           (points-bounding-box (bezier-segment->list s2))))
+
+; BezierSegment BezierSegment -> (listOf Vec)
+; produce the points where two bezier segments cross; the same intersection can be
+; found more than once.
 ; Changed: as before the segments are divided in halves until they are lines, but
 ; the same steps are used for every type of segment
-(define (segment-intersections s1 s2)
+(define (segment-crossings s1 s2)
   (define (halves s)
     (if (flat? s) (list s) (split-at-time s 0.5)))
-  (if (not (overlap-bounding-boxes? (points-bounding-box (bezier-segment->list s1))
-                                    (points-bounding-box (bezier-segment->list s2))))
+  (if (not (segments-overlap-boxes? s1 s2 0))
       '()
       (match* ((halves s1) (halves s2))
         [((list _) (list _))
@@ -1574,7 +1695,7 @@
                                (bezier-segment-endpoints s2)))))]
         [(parts1 parts2)
          (append* (for*/list ([a parts1] [b parts2])
-                    (segment-intersections a b)))])))
+                    (segment-crossings a b)))])))
 
 ; Path Path -> (listof Vec)
 ; New: produce the nodes of each path that are also on the other one. Where two
@@ -1862,6 +1983,60 @@
                       (list true-type (circle 50 50 45)))])
       (check-operations (first pair) (second pair))
       (check-operations (second pair) (first pair))))
+
+  (test-case "a node at the height of the other path"
+    ; the paths are apart, but the coordinates of the circle are not integers
+    (define round (circle 20 20 60))
+    (define small (rectangle 110 10 130 30))
+    (check-false (point-inside-path? (vec 130 20) round))
+    (check-equal? (bezier-union round small) (list round small)))
+
+  (test-case "intersections of two segments"
+    (define arch (quadratic-segment (vec 0 0) (vec 50 100) (vec 100 0)))
+    (define curve (cubic-segment (vec 0 0) (vec 0 100) (vec 100 100) (vec 100 0)))
+    (define (horizontal y) (line-segment (vec 0 y) (vec 100 y)))
+    (define (check-points s1 s2 expected)
+      (for ([found (list (segment-intersections s1 s2) (segment-intersections s2 s1))])
+        (check-equal? (length found) (length expected) (format "~a ~a: ~a" s1 s2 found))
+        (for ([v expected])
+          (check-true (ormap (lambda (other) (near? v other 0.01)) found)
+                      (format "~a is not in ~a" v found)))))
+    ; every point once, also where a curve is divided and where it is only touched
+    (check-points arch (line-segment (vec 50 0) (vec 50 100)) (list (vec 50 50)))
+    (check-points arch (horizontal 50) (list (vec 50 50)))
+    (check-points arch (horizontal 32) (list (vec 20 32) (vec 80 32)))
+    (check-points arch (horizontal 51) null)
+    (check-points arch (quadratic-segment (vec 0 100) (vec 50 0) (vec 100 100)) (list (vec 50 50)))
+    ; from the start to the end of the first segment
+    (check-equal? (map vec-x (segment-intersections (line-segment (vec 100 32) (vec 0 32)) arch))
+                  (sort (map vec-x (segment-intersections (horizontal 32) arch)) >))
+    ; endpoints
+    (check-points (horizontal 0) (line-segment (vec 100 0) (vec 200 0)) (list (vec 100 0)))
+    (check-points (horizontal 0) (line-segment (vec 30 0) (vec 50 50)) (list (vec 30 0)))
+    (check-points curve (horizontal 0) (list (vec 0 0) (vec 100 0)))
+    ; shared parts
+    (check-points curve curve (list (vec 0 0) (vec 100 0)))
+    (check-points curve (bezier-segment-reverse curve) (list (vec 0 0) (vec 100 0)))
+    (check-points (horizontal 0) (line-segment (vec 50 0) (vec 200 0)) (list (vec 50 0) (vec 100 0)))
+    (check-points (first (split-at-time curve 0.6)) (second (split-at-time curve 0.3))
+                  (list (point-at-time curve 0.3) (point-at-time curve 0.6)))
+    ; a very sharp turn, that can't be divided into lines
+    (check-points (line-segment (vec 119 64) (vec 190 152))
+                  (cubic-segment (vec 149 13) (vec 114 137) (vec 175 84) (vec 117 37))
+                  null))
+
+  (test-case "intersections of two lists of segments"
+    (define (points a b)
+      (sort (map vec->list (bezier-intersections (path-segments a) (path-segments b)))
+            (lambda (p q) (or (< (first p) (first q))
+                              (and (= (first p) (first q)) (< (second p) (second q)))))))
+    (check-equal? (points square (rectangle 50 50 150 150)) '((50 100) (100 50)))
+    ; a corner belongs to two segments of each path
+    (check-equal? (points square (rectangle 100 100 200 200)) '((100 100)))
+    (check-equal? (points square square) '((0 0) (0 100) (100 0) (100 100)))
+    (check-equal? (points square (rectangle 100 20 200 80)) '((100 20) (100 80)))
+    (check-equal? (points (circle 0 0 100) (circle 200 0 100)) '((100 0)))
+    (check-equal? (bezier-intersections null (path-segments square)) null))
 
   (test-case "only closed paths"
     (check-exn exn:fail:contract? (lambda () (bezier-union square open)))
