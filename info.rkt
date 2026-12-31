@@ -1,5 +1,7 @@
 #lang info
 
+;;; AI-WRITTEN CODE (whole file)
+
 (define collection "bezier")
 (define pkg-desc "Bezier segments and paths: geometry, Boolean operations and drawing")
 (define version "0.1")
