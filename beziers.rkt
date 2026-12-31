@@ -488,7 +488,33 @@
                     (vec x2 y2))]
     [_ (error "Object is not a valid Quadratic Bézier Segment")]))
 
-       
+; LineSegment -> QuadraticSegment
+; Produces a Quadratic Segment representation of a line
+; Offcurve control point is placed at one half of the segment length
+; Useful for interpolations
+(define (line->quadratic-bezier-segment l)
+  (match l
+  [(line-segment p0 p1)
+    (quadtratic-segment p0
+                   (vec+ p0 (vec* (vec- p1 p0) 1/2))
+                   p1)]
+  [_ (error "Object is not a valid Line Segment")]  
+    ))
+
+; LineSegment -> CubicSegment
+; Produces a Cubic Segment representation of a line
+; Offcurve control points are placed at one third of the segment length
+; Useful for interpolations
+(define (line->cubic-bezier-segment l)
+  (match l
+  [(line-segment p0 p1)
+    (cubic-segment p0
+                   (vec+ p0 (vec* (vec- p1 p0) 1/3))
+                   (vec+ p0 (vec* (vec- p1 p0) 2/3))
+                   p1)]
+  [_ (error "Object is not a valid Line Segment")]  
+    ))
+
 
 
 (define cb (cubic-segment (vec 0 1000) (vec 550 1000) (vec 1000 550) (vec 1000 0)))
