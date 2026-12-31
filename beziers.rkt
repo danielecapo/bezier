@@ -18,49 +18,97 @@
          "utilities.rkt"
          "legendregauss.rkt")
 
-;(provide  
-; (contract-out
-;  [bezier/c (-> any/c boolean?)]
-;  [segment/c (-> any/c boolean?)]
-;  [cubic-segment/c (-> any/c boolean?)]
-;  [cubic-bezier/c (-> any/c boolean?)]
-;  [closed-bezier/c (-> any/c boolean?)]
-;  [closed? (-> bezier/c boolean?)]
-;  [segments (->* (bezier/c) (natural-number/c) (listof bezier/c))]
-;  [on-curve-points (->* (bezier/c) (natural-number/c) (listof vec?))]
-;  [end-points (-> bezier/c (cons/c vec? vec?))]
-;  [off-curve-points (-> segment/c (listof vec?))]
-;  [line-segment? (-> segment/c boolean?)]
-;  [canonical-line-segment (-> cubic-segment/c cubic-segment/c)]
-;  [split (-> segment/c (real-in 0 1) (values segment/c segment/c))]
-;  [join-beziers (->* (bezier/c) () #:rest (listof bezier/c) bezier/c)]
-;  [point-at (-> segment/c (real-in 0 1) vec?)]
-;  [polygonize-segment (-> segment/c natural-number/c (listof vec?))]
-;  [end-points-bounding-box (-> segment/c bounding-box/c)]
-;  [end-points-at-extrema? (-> segment/c boolean?)]
-;  [segment-bounding-box (-> segment/c bounding-box/c)]
-;  [bezier-bounding-box (->* (bezier/c) (natural-number/c) bounding-box/c)]
-;  [bezier-signed-area (->* (bezier/c) (natural-number/c natural-number/c) real?)]
-;  [bezier-area (->* (bezier/c) (natural-number/c natural-number/c) (and/c real? positive?))]
-;  [clockwise? (-> bezier/c boolean?)]
-;  [clockwise (-> closed-bezier/c closed-bezier/c)]
-;  [cubic-bezier-intersections (-> cubic-bezier/c cubic-bezier/c (listof vec?))]
-;  [cubic-segment-intersections (-> cubic-segment/c cubic-segment/c (listof vec?))]
-;  [line-segment-intersections (-> segment/c segment/c (listof vec?))]
-;  [segment-intersect-hor (-> real? segment/c (listof vec?))]
-;  [segment-intersect-vert (-> real? segment/c (listof vec?))]
-;  [bezier-intersect-hor (->* (real? bezier/c) (natural-number/c) (listof vec?))]
-;  [bezier-intersect-vert (->* (real? bezier/c) (natural-number/c) (listof vec?))]
-;  [bezier-boundaries-hor (->* (real? bezier/c) (natural-number/c) bounding-box/c)]
-;  [point-inside-bezier? (-> vec? closed-bezier/c boolean?)]
-;  [bezier-subtract (-> closed-bezier/c closed-bezier/c (listof closed-bezier/c))]
-;  [bezier-union (-> closed-bezier/c closed-bezier/c (listof closed-bezier/c))]
-;  [bezier-intersection (-> closed-bezier/c closed-bezier/c (listof closed-bezier/c))]
-;  [split-at-point (-> segment/c vec? (values segment/c segment/c))]
-;  [bezier->path (-> cubic-bezier/c (is-a?/c dc-path%) (is-a?/c dc-path%))]
-;  [print-beziers (->* () () #:rest (listof cubic-bezier/c) void?)]
-;  [beziers->pict (->* () () #:rest (listof cubic-bezier/c) pict:pict?)]))
-;  
+;;; AI-WRITTEN CODE: BEGIN (provide)
+; Vectors, bounding boxes and the generic transformations are provided by vec.rkt
+; and bounding-box.rkt
+
+(provide
+ (contract-out
+  ; Segments
+  [struct line-segment ((p0 vec?)
+                        (p1 vec?))]
+  [struct quadratic-segment ((p0 vec?)
+                             (p1 vec?)
+                             (p2 vec?))]
+  [struct cubic-segment ((p0 vec?)
+                         (p1 vec?)
+                         (p2 vec?)
+                         (p3 vec?))]
+  [bezier-segment? (-> any/c boolean?)]
+  [bezier-segment/c flat-contract?]
+  [list->bezier-segment (-> (listof vec?) bezier-segment/c)]
+  [bezier-segment->list (-> bezier-segment/c (listof vec?))]
+  [bezier-segment-reverse (-> bezier-segment/c bezier-segment/c)]
+  [bezier-segment-control-points (-> bezier-segment/c (listof vec?))]
+  [bezier-segment-endpoints (-> bezier-segment/c (list/c vec? vec?))]
+  [quadratic->cubic-bezier-segment (-> quadratic-segment? cubic-segment?)]
+  [line->quadratic-bezier-segment (-> line-segment? quadratic-segment?)]
+  [line->cubic-bezier-segment (-> line-segment? cubic-segment?)]
+  [bezier-derivative (-> (or/c quadratic-segment? cubic-segment?)
+                         (or/c line-segment? quadratic-segment?))]
+  [point-at-time (-> bezier-segment/c (real-in 0 1) vec?)]
+  [time-at-point (-> bezier-segment/c vec? real?)]
+  [split-at-time (-> bezier-segment/c (real-in 0 1)
+                     (list/c (or/c bezier-segment/c #f) (or/c bezier-segment/c #f)))]
+  [split-at-point (-> bezier-segment/c vec? (listof bezier-segment/c))]
+  [bezier-segment-split-at-extrema (-> bezier-segment/c path?)]
+  [bezier-segment-length (-> bezier-segment/c (and/c real? (not/c negative?)))]
+  [bezier-segment-polygonize (-> bezier-segment/c exact-positive-integer? (listof vec?))]
+  ; the next two procedures don't work with lines yet
+  [bezier-segment-polygonize-regular (-> (or/c quadratic-segment? cubic-segment?)
+                                         exact-positive-integer?
+                                         (listof vec?))]
+  [time-for-length (->* ((or/c quadratic-segment? cubic-segment?) (and/c real? positive?))
+                        ((and/c real? positive?))
+                        real?)]
+  [bezier-segment-roots (->* ((or/c line-segment? quadratic-segment?))
+                             ((or/c 'x 'y))
+                             (listof (real-in 0 1)))]
+  [find-extremes (->* ((or/c quadratic-segment? cubic-segment?))
+                      ((or/c 'x 'y))
+                      (listof (real-in 0 1)))]
+  [bezier-endpoints-bounding-box (-> bezier-segment/c bounding-box/c)]
+  [bezier-endpoints-at-extrema? (-> bezier-segment/c boolean?)]
+  [bezier-segment-bounding-box (-> bezier-segment/c bounding-box/c)]
+  [bezier-segment-signed-area (-> bezier-segment/c real?)]
+  [bezier-segment-is-clockwise? (-> bezier-segment/c boolean?)]
+  [segment-intersect-hor (-> real? bezier-segment/c (listof real?))]
+  ; Paths
+  [struct path ((segments (non-empty-listof bezier-segment/c))
+                (closed? boolean?))]
+  [struct path-point ((position vec?)
+                      (on-curve? boolean?))]
+  [closed-path/c flat-contract?]
+  [path->points (-> path? (listof path-point?))]
+  [points->path (->* ((listof path-point?) boolean?)
+                     (#:quadratic? boolean?)
+                     path?)]
+  [path-nodes (-> path? (listof vec?))]
+  [path-move-node (-> path? natural-number/c vec? path?)]
+  [path-map-segments (-> (-> bezier-segment/c bezier-segment/c) path? path?)]
+  [path-length (-> path? (and/c real? (not/c negative?)))]
+  [path-split-at-time (-> path? natural-number/c (real-in 0 1) (listof (or/c path? #f)))]
+  [path-find-extremes (->* (path?)
+                           ((or/c 'x 'y))
+                           (listof (cons/c natural-number/c (real-in 0 1))))]
+  [path-split-at-extrema (-> path? path?)]
+  [path-bounding-box (-> path? bounding-box/c)]
+  [path-signed-area (-> closed-path/c real?)]
+  [path-reverse (-> path? path?)]
+  [clockwise? (-> closed-path/c boolean?)]
+  [clockwise (-> closed-path/c closed-path/c)]
+  [c-clockwise (-> closed-path/c closed-path/c)]
+  [point-inside-path? (-> vec? closed-path/c boolean?)]
+  ; Boolean operations
+  [bezier-subtract (-> closed-path/c closed-path/c (listof closed-path/c))]
+  [bezier-union (-> closed-path/c closed-path/c (listof closed-path/c))]
+  [bezier-intersection (-> closed-path/c closed-path/c (listof closed-path/c))]
+  ; Drawing
+  [bezier-segment->path (-> bezier-segment/c (is-a?/c dc-path%) void?)]
+  [path->drawing-path (-> path? (is-a?/c dc-path%) void?)]
+  [bezier-segments->pict (->* () () #:rest (listof (or/c bezier-segment/c path?)) pict:pict?)]))
+
+;;; AI-WRITTEN CODE: END (provide)
 
 ; Data Definition
 
@@ -781,6 +829,10 @@
             (unless (boolean? closed?)
               (raise-argument-error name "boolean?" closed?))
             (values (join-segments segments closed? name) closed?)))
+
+; Contract for the closed paths
+(define closed-path/c
+  (flat-named-contract 'closed-path/c (lambda (p) (and (path? p) (path-closed? p)))))
 
 ; (Listof BezierSegment) Boolean Symbol -> (Listof BezierSegment)
 ; Produces the segments with the shared endpoints snapped together.
