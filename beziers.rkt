@@ -936,6 +936,73 @@
               [t (segment-extreme-times s axis)])
     (cons i t)))
 
+; BezierSegment -> (Listof (cons Real (Listof (or 'x 'y))))
+; Produces the times where the segment has an extreme, in growing order and without
+; the endpoints; each time comes with the axes that have the extreme there
+(define (segment-extreme-cuts s)
+  (define xs (segment-extreme-times s 'x))
+  (define ys (segment-extreme-times s 'y))
+  (for/list ([t (sort (remove-duplicates (append xs ys) =) <)]
+             #:when (< 0 t 1))
+    (cons t (append (if (memv t xs) '(x) null)
+                    (if (memv t ys) '(y) null)))))
+
+; (or QuadraticSegment CubicSegment) Real (Listof (or 'x 'y)) -> (List BezierSegment BezierSegment)
+; Like split-at-time, for a time (0 < t < 1) where the segment has an extreme on
+; the given axes. The tangent there is vertical (extreme on x) or horizontal
+; (extreme on y): the control points next to the split are aligned with it
+; exactly, because the coordinates of a Vec are rounded
+(define (split-at-extreme s t axes)
+  (match-define (list left right) (split-at-time s t))
+  (define node (second (bezier-segment-endpoints left)))
+  (define (align s i)
+    (define points (bezier-segment->list s))
+    (define v (list-ref points i))
+    (list->bezier-segment
+     (list-set points i (vec (vec-x (if (memq 'x axes) node v))
+                             (vec-y (if (memq 'y axes) node v))))))
+  (list (align left (- (length (bezier-segment->list left)) 2))
+        (align right 1)))
+
+; BezierSegment -> Boolean
+; True if all the points of the segment are the same point, within precision
+(define (segment-collapsed? s)
+  (define points (bezier-segment->list s))
+  (andmap (lambda (v) (within-precision? v (car points))) (cdr points)))
+
+; BezierSegment -> Path
+; Splits the segment at its extremes on both axes and produces an open path, whose
+; segments have the same type as the given one and extremes only at their endpoints.
+; A segment without extremes between its endpoints (a line, for example) produces
+; a path with that segment only.
+; An extreme so close to an endpoint, or to another extreme, that the part between
+; them would be a single point doesn't split the segment.
+; Example
+; (bezier-segment-split-at-extrema (quadratic-segment (vec 0 0) (vec 50 100) (vec 100 0)))
+; -> (path (list (quadratic-segment (vec 0 0) (vec 25 50) (vec 50 50))
+;                (quadratic-segment (vec 50 50) (vec 75 50) (vec 100 0)))
+;          #f)
+(define (bezier-segment-split-at-extrema s)
+  ; start is the time, in the given segment, where the part still to split begins
+  (let loop ([rest s] [start 0] [cuts (segment-extreme-cuts s)] [done null])
+    (match cuts
+      [(list) (path (reverse (cons rest done)) #f)]
+      [(cons (cons t axes) others)
+       (match-define (list left right)
+         (split-at-extreme rest (/ (- t start) (- 1 start)) axes))
+       (if (or (segment-collapsed? left) (segment-collapsed? right))
+           (loop rest start others done)
+           (loop right t others (cons left done)))])))
+
+; Path -> Path
+; Splits every segment of the path at its extremes on both axes (see
+; bezier-segment-split-at-extrema). The nodes of the given path are kept, and a
+; closed path stays closed
+(define (path-split-at-extrema p)
+  (path (append-map (compose path-segments bezier-segment-split-at-extrema)
+                    (path-segments p))
+        (path-closed? p)))
+
 ; Path -> BoundingBox
 ; Produces the bounding box of the path
 (define (path-bounding-box p)
@@ -1207,6 +1274,55 @@
                     (append-map (lambda (s) (bezier-segment-polygonize s 1000)) (path-segments p)))))
       (for ([side (list bounding-box-min-x bounding-box-min-y bounding-box-max-x bounding-box-max-y)])
         (check-= (side bb) (side sampled) 0.01))))
+
+  (test-case "split at extrema"
+    (define split bezier-segment-split-at-extrema)
+    ; no extremes between the endpoints: the segment doesn't change
+    (for ([s (list line quad
+                   (cubic-segment (vec 0 0) (vec 0 55) (vec 45 100) (vec 100 100))
+                   (cubic-segment (vec 0.0 0.0) (vec 0.0 55.5) (vec 45.5 100.5) (vec 100.5 100.5)))])
+      (check-equal? (split s) (path (list s) #f)))
+    (check-equal? (split (quadratic-segment (vec 0 0) (vec 50 100) (vec 100 0)))
+                  (path (list (quadratic-segment (vec 0 0) (vec 25 50) (vec 50 50))
+                              (quadratic-segment (vec 50 50) (vec 75 50) (vec 100 0)))
+                        #f))
+    ; extremes on both axes, at different times and at the same time (a cusp)
+    (define bulge (cubic-segment (vec 0 0) (vec -40 80) (vec 160 120) (vec 100 0)))
+    (define s-shape (cubic-segment (vec 0 0) (vec 150 100) (vec -50 -100) (vec 100 20)))
+    (define both (quadratic-segment (vec 0 0) (vec 120 100) (vec 60 -40)))
+    (define cusp (cubic-segment (vec 0 0) (vec 100 100) (vec 0 100) (vec 100 0)))
+    (define (check-extremes-at-endpoints p)
+      (for* ([s (path-segments p)] [axis (list vec-x vec-y)])
+        (define ends (map axis (bezier-segment-endpoints s)))
+        (for ([v (bezier-segment-polygonize s 50)])
+          (check-true (<= (- (apply min ends) 0.001) (axis v) (+ (apply max ends) 0.001))))))
+    (for ([s (list bulge s-shape both cusp)] [n '(4 5 3 2)])
+      (define p (split s))
+      (check-false (path-closed? p))
+      (check-equal? (length (path-segments p)) n)
+      (check-extremes-at-endpoints p)
+      ; the tangents at the extremes are exactly horizontal or vertical
+      (check-true (andmap bezier-endpoints-at-extrema? (path-segments p)))
+      ; the shape is the same: the points of the given segment are on the parts
+      (check-equal? (bezier-segment-endpoints s)
+                    (list (first (path-nodes p)) (last (path-nodes p))))
+      ; (the length of a segment with a cusp is less accurate)
+      (check-= (path-length p) (bezier-segment-length s) 0.2)
+      (for ([t '(0.1 0.3 0.45 0.7 0.9)])
+        (check-true (ormap (lambda (part) (not (nan? (time-at-point part (point-at-time s t)))))
+                           (path-segments p))))
+      ; there is nothing more to split
+      (check-equal? (path-split-at-extrema p) p))
+    ; paths
+    (for ([p (list open closed (path (list bulge (line-segment (vec 100 0) (vec 0 0))) #t))]
+          [n '(2 4 5)])
+      (define result (path-split-at-extrema p))
+      (check-equal? (path-closed? result) (path-closed? p))
+      (check-equal? (length (path-segments result)) n)
+      (check-true (andmap (lambda (v) (and (member v (path-nodes result)) #t)) (path-nodes p)))
+      (check-extremes-at-endpoints result)
+      (check-= (path-length result) (path-length p) 0.1)
+      (check-equal? (path-split-at-extrema result) result)))
 
   (test-case "time at point"
     (define (check-time s t)
