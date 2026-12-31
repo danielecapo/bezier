@@ -495,7 +495,7 @@
 (define (line->quadratic-bezier-segment l)
   (match l
   [(line-segment p0 p1)
-    (quadtratic-segment p0
+    (quadratic-segment p0
                    (vec+ p0 (vec* (vec- p1 p0) 1/2))
                    p1)]
   [_ (error "Object is not a valid Line Segment")]  
@@ -515,6 +515,34 @@
   [_ (error "Object is not a valid Line Segment")]  
     ))
 
+
+;;; AI-WRITTEN CODE: BEGIN (tests for the line conversions)
+
+(module+ test
+  (require rackunit)
+
+  (test-case "line to quadratic and cubic"
+    (check-equal? (line->quadratic-bezier-segment (line-segment (vec 0 0) (vec 300 -60)))
+                  (quadratic-segment (vec 0 0) (vec 150 -30) (vec 300 -60)))
+    (check-equal? (line->cubic-bezier-segment (line-segment (vec 0 0) (vec 300 -60)))
+                  (cubic-segment (vec 0 0) (vec 100 -20) (vec 200 -40) (vec 300 -60)))
+    ; the curves are at the same point as the line at every time, up to the
+    ; rounding of vec; the last line has no length
+    (for* ([l (list (line-segment (vec 10 20) (vec 110 -47))
+                    (line-segment (vec -3.7 512.25) (vec 640.1 -0.3))
+                    (line-segment (vec 50 0) (vec 50 700))
+                    (line-segment (vec 5 5) (vec 5 5)))]
+           [convert (list line->quadratic-bezier-segment line->cubic-bezier-segment)])
+      (define c (convert l))
+      (check-equal? (bezier-segment-endpoints c) (bezier-segment-endpoints l))
+      (check-= (bezier-segment-length c) (bezier-segment-length l) 0.001)
+      (for ([t '(0 0.1 1/3 0.5 0.75 1)])
+        (check-= (vec-length (vec- (point-at-time c t) (point-at-time l t))) 0 0.0005)))
+    (for ([convert (list line->quadratic-bezier-segment line->cubic-bezier-segment)])
+      (check-exn #rx"not a valid Line Segment"
+                 (lambda () (convert (convert (line-segment (vec 0 0) (vec 1 1)))))))))
+
+;;; AI-WRITTEN CODE: END (tests for the line conversions)
 
 
 (define cb (cubic-segment (vec 0 1000) (vec 550 1000) (vec 1000 550) (vec 1000 0)))
